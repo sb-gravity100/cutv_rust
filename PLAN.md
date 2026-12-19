@@ -119,6 +119,16 @@ Mirrors nyaa-stream's flow, minus Tauri:
 - **Update:** per-user install, so there's no UAC prompt. The app downloads and verifies in the background, the user clicks the status-bar button, the installer runs `/VERYSILENT`, and the app relaunches on the same video.
 - **Known gap:** the installer only ships the exe. The GStreamer/FFmpeg runtime still has to be set up separately (see Architecture decision).
 
+## Migration to GPUI + ffmpeg-next playback (Phase 15, target v0.2.0, 2026-12-20)
+
+SB's decision: move the UI from `eframe`/`egui` to Zed's **GPUI** (`gpui` crate on crates.io) and drop GStreamer entirely.
+
+- **UI:** `main.rs`/`app.rs`/`crop.rs` are rewritten as GPUI views (`Render` impls, `div()` layout, `canvas()` for the timeline and crop overlay). Video frames go in as a `gpui::RenderImage` (BGRA) that is rebuilt per decoded frame. GPUI has no video widget, so this per-frame image upload *is* the video surface. Perf has to be checked against the egui texture path (see the low-FPS investigation).
+- **Playback:** Approach 5 revives Approach 3 (hand-rolled `ffmpeg-next` decoder) on purpose. This is a known re-try, not an accident. What is different now: (1) the scrub proxy (gop=8) makes frame-exact seeks cheap, and that was the hardest part of Approach 3; (2) `ffmpeg-next` is already proven in-process here (export/proxy/thumbs/gif). Design: one decode thread that owns demuxer + decoders and takes commands over a channel (`Play/Pause/Seek/Step/Speed/Mute`). Each command carries a generation counter, so `is_seeking()` is exact (it is true until a frame for the latest seek generation is out). Video is converted to BGRA by swscale. Audio is resampled to f32 and played by `cpal`; the audio clock is the master clock and video frames are shown against it. Speed: `atempo` (keep pitch) or `asetrate` in a libavfilter graph, as export already does. The public API stays the same as GStreamer's `Player` so the UI port does not depend on it.
+- **Decoupling:** background modules (`proxy`, `thumbs`, `gif`, `updater`, export threads) take a `Waker = Arc<dyn Fn() + Send + Sync>` instead of `egui::Context`.
+- **Removed:** `gstreamer*` crates, `eframe`/`egui`, `rodio` (replaced by `cpal`), the vcpkg GStreamer overlay, the `GST_PLUGIN_PATH` env requirement. `src/bin/mpv_spike.rs` stays.
+- **Risk:** Approach 3 failed on A/V sync, pacing, and seek freezes. If the decoder regresses the same way, fall back to keeping GStreamer behind the same `Player` API. The UI port is independent of that choice.
+
 ## Features to add (all approved, in priority order)
 
 1. ~~**Cut progress bar**~~ — done, see `PHASES.md` Phase 2.

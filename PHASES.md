@@ -202,6 +202,16 @@ Whole-codebase review findings:
 - [x] `FILE_INDEX.md` unchanged (no files added); `commits.md`.
 - [x] `export.rs`/`gif.rs`: IN/OUT (from GStreamer, zero-based) were compared against raw libav pts, which include the container's start offset — cuts on MPEG-TS/some MKV sources landed late by that offset. Shift IN/OUT by the earliest audio/video stream `start_time` (`probe::start_offset`) before seeking/trimming.
 
+## Phase 15 — GPUI UI + ffmpeg-next playback, GStreamer removed (target v0.2.0, 2026-12-20)
+
+See PLAN.md "Migration to GPUI + ffmpeg-next playback".
+
+- [ ] 15a `Waker` callback replaces `egui::Context` in `proxy.rs`/`thumbs.rs`/`gif.rs`/`updater.rs`.
+- [ ] 15b `player.rs` rewritten on `ffmpeg-next` + `cpal` with the same public API (`DecodedFrame` becomes BGRA); GStreamer deps removed.
+- [ ] 15c `main.rs`/`app.rs`/`crop.rs` ported to GPUI: video surface, timeline + thumbnails + IN/OUT drag, transport/edit rows, status bar, export popup, speed popup, crop overlay, drag-and-drop, file picker, all keyboard shortcuts.
+- [ ] 15d Integrate, `cargo build --release`, manual playback/seek/step/export check on a sample video.
+- [ ] 15e Docs: CLAUDE.md, FILE_INDEX.md, README.md, `.cargo/config.toml` comments, installer notes (no GStreamer runtime).
+
 ## Deferred (not scheduled)
 
 - yt-dlp URL download support.
