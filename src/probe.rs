@@ -71,6 +71,27 @@ pub fn nvenc_available() -> bool {
     })
 }
 
+/// Earliest start_time (seconds) across the best video and audio streams.
+/// libav packet/frame pts include this container offset (non-zero on
+/// MPEG-TS and some MKV/MP4-with-edit-list sources), while GStreamer
+/// playback — where IN/OUT come from — reports a zero-based timeline.
+/// Add this to IN/OUT before seeking/trimming with libav timestamps.
+pub fn start_offset(ictx: &ff::format::context::Input) -> f64 {
+    const NOPTS: i64 = i64::MIN; // AV_NOPTS_VALUE
+    let off = [media::Type::Video, media::Type::Audio]
+        .into_iter()
+        .filter_map(|t| ictx.streams().best(t))
+        .filter(|s| s.start_time() != NOPTS)
+        .map(|s| {
+            let tb = s.time_base();
+            s.start_time() as f64 * tb.numerator() as f64 / tb.denominator().max(1) as f64
+        })
+        .fold(f64::INFINITY, f64::min);
+    let off = if off.is_finite() { off } else { 0.0 };
+    debug!("start_offset = {off:.6}s");
+    off
+}
+
 /// ffmpeg's `atempo` filter only accepts a 0.5-2.0 rate per stage; chain
 /// multiple stages to cover this app's full speed range (0.1x-10x). Used as
 /// a libavfilter graph-string fragment by `export.rs` (pitch-preserving

@@ -655,6 +655,13 @@ pub fn cut_video(
     let v_index = ictx.streams().best(media::Type::Video).map(|s| s.index());
     let a_index = ictx.streams().best(media::Type::Audio).map(|s| s.index());
 
+    // IN/OUT are zero-based (GStreamer's timeline); libav pts carry the
+    // container's start offset. Shift into libav's absolute timeline so
+    // the seek, `in_t_pts` rebasing and trim checks below all agree.
+    let offset = crate::probe::start_offset(&ictx);
+    let (in_t, out_t) = (in_t + offset, out_t + offset);
+    if offset != 0.0 { debug!("export: start offset {offset:.6}s -> [{in_t:.3}, {out_t:.3}]"); }
+
     let mut video = match v_index {
         Some(idx) => {
             let stream = ictx.stream(idx).ok_or_else(|| anyhow!("video stream {idx} vanished"))?;

@@ -186,6 +186,10 @@ fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, collector: Co
     let v_index = ictx.streams().best(media::Type::Video)
         .ok_or_else(|| anyhow!("no video stream found in: {src_path}"))?
         .index();
+    // Zero-based IN/OUT -> libav's absolute timeline (see probe::start_offset).
+    let offset = crate::probe::start_offset(&ictx);
+    let (in_t, out_t) = (in_t + offset, out_t + offset);
+    if offset != 0.0 { debug!("gif: start offset {offset:.6}s"); }
 
     let (mut decoder, mut graph, tb) = {
         let stream = ictx.stream(v_index).ok_or_else(|| anyhow!("video stream vanished"))?;
