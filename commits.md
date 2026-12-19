@@ -1,3 +1,42 @@
+### `9ead0dc` · 2026-12-20 · merge: ffmpeg-next player (Phase 15b) into GPUI UI
+- `Cargo.toml`
+- `Cargo.lock`
+- `FILE_INDEX.md`
+- `PHASES.md`
+- `src/app.rs`
+
+### `656e082` · 2026-12-20 · docs: update FILE_INDEX for ffmpeg-next player
+- `FILE_INDEX.md`
+
+### `450e5d4` · 2026-12-20 · test: add headless player_check example
+- `examples/player_check.rs`
+
+### `e4a746f` · 2026-12-20 · feat: replace GStreamer player with ffmpeg-next decode thread + cpal audio
+- `src/player.rs`
+- `Cargo.toml`
+- `Cargo.lock`
+- `src/app.rs`
+
+### `e1fb6e7` · 2026-12-20 · docs: FILE_INDEX and PHASES for GPUI port (15a, 15c)
+- `FILE_INDEX.md`
+- `PHASES.md`
+
+### `1b783fc` · 2026-12-20 · feat: port UI from eframe/egui to GPUI (Phase 15c)
+- `Cargo.toml`
+- `Cargo.lock`
+- `src/main.rs`
+- `src/app.rs`
+- `src/crop.rs`
+- `src/probe.rs`
+
+### `62f69be` · 2026-12-20 · refactor: Waker callback replaces egui::Context in background modules (Phase 15a)
+- `src/util.rs`
+- `src/proxy.rs`
+- `src/thumbs.rs`
+- `src/gif.rs`
+- `src/updater.rs`
+- `src/app.rs`
+
 ### `8bc72f7` · 2026-12-20 · docs: plan GPUI + ffmpeg-next migration (Phase 15)
 - `PLAN.md`
 - `PHASES.md`
