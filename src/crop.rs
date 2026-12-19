@@ -65,6 +65,14 @@ impl CropRect {
         self.y = self.y.clamp(0.0, src_h - self.h);
     }
 
+    /// Largest centered rect of aspect `ratio` (w/h) that fits in 90% of
+    /// the frame (Phase 16g presets).
+    pub fn with_aspect(src_w: u32, src_h: u32, ratio: f32) -> Self {
+        let (sw, sh) = (src_w as f32 * 0.9, src_h as f32 * 0.9);
+        let (w, h) = if sw / sh > ratio { (sh * ratio, sh) } else { (sw, sw / ratio) };
+        CropRect { x: (src_w as f32 - w) / 2.0, y: (src_h as f32 - h) / 2.0, w, h }
+    }
+
     /// ffmpeg `-vf crop=w:h:x:y` value.
     pub fn to_vf(self) -> String {
         format!(
@@ -182,4 +190,31 @@ pub fn paint(window: &mut Window, _cx: &mut App, canvas: Rf, c: Rf, accent: Hsla
         let fill_c: Hsla = if active == Some(h) { gpui::white() } else { accent };
         window.paint_quad(gpui::quad(r, px(2.0), fill_c, px(1.0), gpui::rgba(0x000000c8), BorderStyle::Solid));
     }
+}
+
+/// Re-imposes aspect `ratio` (w/h) after a handle drag (Phase 16g: preset
+/// ratio or Shift held). The edge/corner opposite the dragged handle stays
+/// put; if the result would leave the frame, both sides shrink to fit.
+pub fn enforce_aspect(r: &mut CropRect, handle: Handle, ratio: f32, src_w: f32, src_h: f32) {
+    if ratio <= 0.0 || handle == Handle::Move { return; }
+    let (right, bottom, cx, cy) = (r.x + r.w, r.y + r.h, r.x + r.w / 2.0, r.y + r.h / 2.0);
+    match handle {
+        Handle::N | Handle::S => { r.w = r.h * ratio; r.x = cx - r.w / 2.0; }
+        Handle::E | Handle::W => { r.h = r.w / ratio; r.y = cy - r.h / 2.0; }
+        _ => { r.h = r.w / ratio; }
+    }
+    // Fit inside the frame, preserving the ratio.
+    let scale = (src_w / r.w).min(src_h / r.h).min(1.0);
+    r.w = (r.w * scale).max(MIN_SIZE);
+    r.h = (r.h * scale).max(MIN_SIZE);
+    match handle {
+        Handle::Nw => { r.x = right - r.w; r.y = bottom - r.h; }
+        Handle::Ne => { r.y = bottom - r.h; }
+        Handle::Sw => { r.x = right - r.w; }
+        Handle::W => { r.x = right - r.w; }
+        Handle::N => { r.y = bottom - r.h; }
+        _ => {}
+    }
+    r.x = r.x.clamp(0.0, (src_w - r.w).max(0.0));
+    r.y = r.y.clamp(0.0, (src_h - r.h).max(0.0));
 }

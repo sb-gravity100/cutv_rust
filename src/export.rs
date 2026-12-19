@@ -643,6 +643,7 @@ pub fn cut_video(
     speed: f64,
     keep_pitch: bool,
     opts: ExportOpts,
+    cancel: &std::sync::atomic::AtomicBool,
     mut on_progress: impl FnMut(f32),
 ) -> Result<()> {
     ff::init()?;
@@ -707,6 +708,10 @@ pub fn cut_video(
     let mut a_done = audio.is_none();
 
     for (stream, packet) in ictx.packets() {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            log::info!("cut cancelled by user");
+            bail!("cancelled");
+        }
         let idx = stream.index();
         if Some(idx) == v_index && !v_done {
             let v = video.as_mut().unwrap();
@@ -743,7 +748,8 @@ pub fn cut_audio(
     speed: f64,
     keep_pitch: bool,
     opts: ExportOpts,
+    cancel: &std::sync::atomic::AtomicBool,
     on_progress: impl FnMut(f32),
 ) -> Result<()> {
-    cut_video(src_path, out_path, in_t, out_t, None, speed, keep_pitch, opts, on_progress)
+    cut_video(src_path, out_path, in_t, out_t, None, speed, keep_pitch, opts, cancel, on_progress)
 }

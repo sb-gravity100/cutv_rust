@@ -9,10 +9,11 @@
 // writer is actively consuming (see gifski::new's doc comment).
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Result};
 use ffmpeg_next as ff;
 use ff::{codec, format, frame, media, Rational};
 use gifski::collector::{Collector, ImgVec, RGBA8};
@@ -45,6 +46,7 @@ struct GifProgress {
     total: usize,
     shared: Arc<Mutex<f32>>,
     waker: crate::util::Waker,
+    cancel: Arc<AtomicBool>,
 }
 
 impl ProgressReporter for GifProgress {
@@ -53,7 +55,8 @@ impl ProgressReporter for GifProgress {
         let frac = (self.done as f32 / self.total.max(1) as f32).clamp(0.0, 1.0);
         *self.shared.lock().unwrap() = frac;
         (self.waker)();
-        true
+        // false tells gifski's Writer to stop (user cancelled).
+        !self.cancel.load(Ordering::Relaxed)
     }
 }
 
@@ -70,6 +73,7 @@ pub fn spawn_gif_export(
     progress: Arc<Mutex<f32>>,
     result: Arc<Mutex<Option<GifOutcome>>>,
     waker: crate::util::Waker,
+    cancel: Arc<AtomicBool>,
 ) {
     thread::spawn(move || {
         // The crop rect's own size *is* the pre-scale frame size — no need
@@ -124,8 +128,9 @@ pub fn spawn_gif_export(
             }
         };
 
+        let frames_cancel = cancel.clone();
         let frames_thread = thread::spawn(move || -> usize {
-            match extract_frames(&path, in_t, out_t, &vf, collector) {
+            match extract_frames(&path, in_t, out_t, &vf, collector, &frames_cancel) {
                 Ok(n) => n,
                 Err(e) => {
                     warn!("gif frame extraction failed: {e:#}");
@@ -139,6 +144,7 @@ pub fn spawn_gif_export(
             total: total_frames,
             shared: progress.clone(),
             waker: waker.clone(),
+            cancel: cancel.clone(),
         };
         let write_result = match std::fs::File::create(&out_path) {
             Ok(file) => writer.write(file, &mut reporter),
@@ -148,6 +154,10 @@ pub fn spawn_gif_export(
         let encoded_frames = frames_thread.join().unwrap_or(0);
 
         let outcome = match write_result {
+            _ if cancel.load(Ordering::Relaxed) => {
+                debug!("gif cancelled by user");
+                GifOutcome::Err("cancelled".into())
+            }
             Ok(()) if encoded_frames > 0 => {
                 let name = Path::new(&out_path).file_name().unwrap_or_default().to_string_lossy().to_string();
                 debug!("gif done: {name} ({encoded_frames} frames)");
@@ -180,7 +190,7 @@ fn ts_secs(pts: i64, tb: Rational) -> f64 {
 /// the filter-spec string `vf` (crop/setpts/scale/fps/format, see
 /// `spawn_gif_export`), and pushes each resulting RGBA frame into
 /// `collector`. Returns the number of frames pushed.
-fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, collector: Collector) -> Result<usize> {
+fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, collector: Collector, cancel: &AtomicBool) -> Result<usize> {
     ff::init()?;
     let mut ictx = format::input(&src_path)?;
     let v_index = ictx.streams().best(media::Type::Video)
@@ -211,6 +221,10 @@ fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, collector: Co
 
     for (stream, packet) in ictx.packets() {
         if stream.index() != v_index { continue; }
+        if cancel.load(Ordering::Relaxed) {
+            debug!("gif frame extraction cancelled");
+            bail!("cancelled");
+        }
         decoder.send_packet(&packet)?;
         done = drain(&mut decoder, &mut graph, tb, in_t_pts, in_t, out_t, &collector, &mut frame_index)?;
         if done { break; }

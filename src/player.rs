@@ -24,7 +24,7 @@
 //   ones (same "newest wins" as the old appsink max-buffers=1).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -105,6 +105,7 @@ pub struct Player {
     ui: Arc<Mutex<UiShared>>,
     latest_gen: Arc<AtomicU64>,
     muted: Arc<AtomicBool>,
+    volume: Arc<AtomicU32>, // f32 bits, 0.0-1.0
     // True from seek() until a frame of the latest generation arrives via
     // poll(). app.rs's held frame-stepping and timeline drag check this
     // before issuing another seek so each one actually lands.
@@ -119,11 +120,12 @@ impl Player {
         let ui = Arc::new(Mutex::new(UiShared { frame: None, pos_gen: 0, pos: 0.0, duration }));
         let latest_gen = Arc::new(AtomicU64::new(0));
         let muted = Arc::new(AtomicBool::new(false));
+        let volume = Arc::new(AtomicU32::new(1.0f32.to_bits()));
         let audio = Arc::new(Mutex::new(AudioShared {
             queue: VecDeque::new(), consumed: 0, anchor_t: 0.0, speed: 1.0, playing: false, eof: false,
         }));
 
-        let (stream, dev_rate) = match open_audio(audio.clone(), muted.clone()) {
+        let (stream, dev_rate) = match open_audio(audio.clone(), muted.clone(), volume.clone()) {
             Ok((s, r)) => (Some(s), Some(r)),
             Err(e) => {
                 warn!("Player: no audio output ({e}); video will run on a wall clock");
@@ -148,7 +150,7 @@ impl Player {
 
         let mut p = Player {
             duration, position: 0.0, paused: true, fps: fps.max(1.0),
-            cmd_tx, ui, latest_gen, muted, seeking: false, seek_issued_at: None, _stream: stream,
+            cmd_tx, ui, latest_gen, muted, volume, seeking: false, seek_issued_at: None, _stream: stream,
         };
         // Preroll: a paused seek to 0 delivers the first frame immediately.
         p.seek(0.0);
@@ -202,6 +204,13 @@ impl Player {
     pub fn set_mute(&mut self, m: bool) {
         debug!("set_mute({m})");
         self.muted.store(m, Ordering::Relaxed);
+    }
+
+    /// Output gain, 0.0-1.0 (applied in the cpal callback).
+    pub fn set_volume(&mut self, v: f32) {
+        let v = v.clamp(0.0, 1.0);
+        debug!("set_volume({v:.2})");
+        self.volume.store(v.to_bits(), Ordering::Relaxed);
     }
 
     /// Changes playback rate, keeping the current position (re-seeks so the
@@ -260,7 +269,7 @@ impl Drop for Player {
 
 // ── Audio output ──────────────────────────────────────────────────────────────
 
-fn open_audio(audio: Arc<Mutex<AudioShared>>, muted: Arc<AtomicBool>) -> anyhow::Result<(cpal::Stream, u32)> {
+fn open_audio(audio: Arc<Mutex<AudioShared>>, muted: Arc<AtomicBool>, volume: Arc<AtomicU32>) -> anyhow::Result<(cpal::Stream, u32)> {
     let host = cpal::default_host();
     let device = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no default output device"))?;
     let cfg = device.default_output_config()?;
@@ -273,6 +282,7 @@ fn open_audio(audio: Arc<Mutex<AudioShared>>, muted: Arc<AtomicBool>) -> anyhow:
         &config,
         move |data: &mut [f32], _| {
             let mute = muted.load(Ordering::Relaxed);
+            let gain = f32::from_bits(volume.load(Ordering::Relaxed));
             let mut a = audio.lock().unwrap();
             for out in data.chunks_mut(channels) {
                 let (l, r) = if !a.playing {
@@ -286,7 +296,7 @@ fn open_audio(audio: Arc<Mutex<AudioShared>>, muted: Arc<AtomicBool>) -> anyhow:
                     if a.eof { a.consumed += 1; }
                     (0.0, 0.0)
                 };
-                let (l, r) = if mute { (0.0, 0.0) } else { (l, r) };
+                let (l, r) = if mute { (0.0, 0.0) } else { (l * gain, r * gain) };
                 for (i, s) in out.iter_mut().enumerate() {
                     *s = match i { 0 => l, 1 => r, _ => 0.0 };
                 }
