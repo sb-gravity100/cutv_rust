@@ -149,9 +149,9 @@ pub fn draw(
     painter.rect_filled(Rect::from_min_max(pos2(canvas.min.x, canvas_crop.min.y), pos2(canvas_crop.min.x, canvas_crop.max.y)), 0.0, dim); // left
     painter.rect_filled(Rect::from_min_max(pos2(canvas_crop.max.x, canvas_crop.min.y), pos2(canvas.max.x, canvas_crop.max.y)), 0.0, dim); // right
 
-    painter.rect_stroke(canvas_crop, 0.0, egui::Stroke::new(1.5, accent));
+    painter.rect_stroke(canvas_crop, 0.0, egui::Stroke::new(1.5_f32, accent));
 
-    let hs = 7.0; // handle half-size
+    let hs = 7.0; // handle half-sizes
     let pts = [
         (Handle::Nw, canvas_crop.left_top()), (Handle::Ne, canvas_crop.right_top()),
         (Handle::Sw, canvas_crop.left_bottom()), (Handle::Se, canvas_crop.right_bottom()),
@@ -164,6 +164,6 @@ pub fn draw(
         let r = Rect::from_center_size(p, vec2(hs * 2.0, hs * 2.0));
         let fill = if active == Some(h) { egui::Color32::WHITE } else { accent };
         painter.rect_filled(r, 2.0, fill);
-        painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0, egui::Color32::from_black_alpha(200)));
+        painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(200)));
     }
 }

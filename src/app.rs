@@ -468,6 +468,81 @@ impl CutvApp {
         });
     }
 
+    // do audio
+    fn do_cut_audio(&mut self) {
+        if self.out_t - self.in_t < 0.1 {
+            self.status = "IN/OUT too close (< 0.1 s)".into();
+            return;
+        }
+        if !self.player.paused { self.player.pause(); }
+
+        let p      = Path::new(&self.path);
+        let stem   = p.file_stem().unwrap_or_default().to_string_lossy();
+        // Normalized exports are always H.264 + AAC in an .mp4.
+        let ext    = if self.export_opts.normalize { "mp4".into() }
+                     else { p.extension().unwrap_or_default().to_string_lossy() };
+        let ts_str = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        // p.parent() is Some("") — not None — for a bare relative filename
+        // like "sample.mp4" (no directory component), so a plain
+        // `unwrap_or(".")` never kicks in and building the path by string
+        // formatting produced a leading "/" (filesystem root) instead of
+        // the source's actual directory. `.join()` on a real PathBuf
+        // handles this correctly either way.
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let out_path = dir.join(format!("{stem}_cut_{ts_str}.{ext}"))
+            .to_string_lossy().to_string();
+
+        debug!("cut  [{:.3} → {:.3}]  -> {out_path}", self.in_t, self.out_t);
+        self.status = format!("Cutting → {}", Path::new(&out_path).file_name()
+            .unwrap_or_default().to_string_lossy());
+
+        let path       = self.path.clone();
+        let in_t       = self.in_t;
+        let out_t      = self.out_t;
+        let speed      = self.speed;
+        let keep_pitch = self.keep_pitch;
+        let crop_rect  = self.crop_rect;
+        let export_opts = self.export_opts;
+        let cut_result = self.cut_result.clone();
+        let cut_progress = self.cut_progress_shared.clone();
+        let ctx        = self.ctx.clone();
+        *cut_progress.lock().unwrap() = 0.0;
+
+        thread::spawn(move || {
+            debug!(
+                "ffmpeg-next cut: {path} [{in_t:.3} → {out_t:.3}] crop={crop_rect:?} \
+                 speed={speed} keep_pitch={keep_pitch} opts={export_opts:?} -> {out_path}"
+            );
+
+            let progress_ctx = ctx.clone();
+            let progress_shared = cut_progress.clone();
+            let result = crate::export::cut_audio(
+                &path, &out_path, in_t, out_t, speed, keep_pitch, export_opts,
+                move |frac| {
+                    *progress_shared.lock().unwrap() = frac;
+                    progress_ctx.request_repaint();
+                },
+            );
+
+            let result = match result {
+                Ok(()) => {
+                    let name = Path::new(&out_path)
+                        .file_name().unwrap_or_default()
+                        .to_string_lossy().to_string();
+                    debug!("cut done: {name}");
+                    CutResult::Done(name)
+                }
+                Err(e) => {
+                    log::warn!("cut failed: {e:#}");
+                    CutResult::Err(format!("{e:#}"))
+                }
+            };
+            *cut_result.lock().unwrap() = Some(result);
+            ctx.request_repaint();
+        });
+
+    }
+
     // ── Timeline helpers ──────────────────────────────────────────────────────
 
     fn tl_hit(&self, x: f32, w: f32) -> Drag {
@@ -945,7 +1020,7 @@ impl CutvApp {
                     .stroke(Stroke::NONE)
                     .min_size(vec2(74.0, 34.0)))
                     .clicked()
-                { self.do_cut(); }
+                { self.do_cut(); };
 
                 ui.add_space(4.0);
                 let speed_lbl = format!("{}×", fmt_speed(self.speed));

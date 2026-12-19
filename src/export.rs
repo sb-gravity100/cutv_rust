@@ -731,3 +731,19 @@ pub fn cut_video(
     on_progress(1.0);
     Ok(())
 }
+
+// fn cut audio-only: same as cut_video but without the video stream handling, for
+// the CLI's `-an`/`-vn`-style audio-only export.
+// `cut_video` is already generic enough to handle audio-only (video pipe is None), so this is just a convenience wrapper.
+pub fn cut_audio(
+    src_path: &str,
+    out_path: &str,
+    in_t: f64,
+    out_t: f64,
+    speed: f64,
+    keep_pitch: bool,
+    opts: ExportOpts,
+    on_progress: impl FnMut(f32),
+) -> Result<()> {
+    cut_video(src_path, out_path, in_t, out_t, None, speed, keep_pitch, opts, on_progress)
+}
