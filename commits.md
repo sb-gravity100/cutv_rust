@@ -1,3 +1,11 @@
+### `b097982` · 2026-12-20 · fix(export): offset IN/OUT by the container start time
+- `src/probe.rs`
+- `src/export.rs`
+- `src/gif.rs`
+
+### `060fb2f` · 2026-12-20 · docs: plan export start-offset fix (Phase 14)
+- `PHASES.md`
+
 ### `b237533` · 2026-12-20 · fix(app): UTF-8-safe error truncation, no shortcuts while typing, single export at a time
 - `src/app.rs`
 
