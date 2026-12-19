@@ -1,12 +1,39 @@
-// Crop tool: a resizable/movable rectangle drawn directly over the video
-// texture in egui (no native overlay window needed — GStreamer's frames
-// render as an egui texture, not a native child window like mpv used to,
-// so egui can just draw on top of it — see PLAN.md's "Architecture
-// decision"). Stored in SOURCE-pixel coordinates (not canvas/screen
-// coordinates) since that's what both ffmpeg's `-vf crop=...` and the
-// canvas<->source mapping need, and it stays correct across window resizes.
+// Crop tool: a resizable/movable rectangle drawn over the video frame
+// (the frame is a GPUI `RenderImage` painted in a canvas, so the overlay is
+// just more quads painted on top — no native overlay window). Stored in
+// SOURCE-pixel coordinates (not canvas/screen coordinates) since that's
+// what ffmpeg's `crop=...` filter and the canvas<->source mapping need, and
+// it stays correct across window resizes. Geometry here is plain f32
+// (`Rf`/`Pt`) so this module doesn't depend on the UI framework except for
+// the cursor/paint helpers at the bottom.
 
-use egui::{pos2, vec2, Pos2, Rect, Vec2};
+use gpui::{App, Bounds, CursorStyle, Hsla, Pixels, Window, fill, outline, point, px, size, BorderStyle};
+
+/// Plain f32 point (screen/window pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pt { pub x: f32, pub y: f32 }
+
+/// Plain f32 rectangle (screen/window pixels).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rf { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+impl Rf {
+    pub fn left(&self) -> f32 { self.x }
+    pub fn right(&self) -> f32 { self.x + self.w }
+    pub fn top(&self) -> f32 { self.y }
+    pub fn bottom(&self) -> f32 { self.y + self.h }
+    pub fn cx(&self) -> f32 { self.x + self.w / 2.0 }
+    pub fn cy(&self) -> f32 { self.y + self.h / 2.0 }
+    pub fn contains(&self, p: Pt) -> bool {
+        p.x >= self.left() && p.x <= self.right() && p.y >= self.top() && p.y <= self.bottom()
+    }
+    pub fn from_bounds(b: Bounds<Pixels>) -> Self {
+        Rf { x: b.origin.x.as_f32(), y: b.origin.y.as_f32(), w: b.size.width.as_f32(), h: b.size.height.as_f32() }
+    }
+    pub fn to_bounds(self) -> Bounds<Pixels> {
+        Bounds::new(point(px(self.x), px(self.y)), size(px(self.w), px(self.h)))
+    }
+}
 
 /// Crop region in source-pixel coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -55,34 +82,27 @@ pub enum Handle {
     Ne, Nw, Se, Sw,
 }
 
-/// Maps a source-pixel crop rect onto the on-screen rect the video texture
-/// is currently drawn into (`canvas`, e.g. from `ui_video`'s letterboxed
-/// display rect).
-pub fn to_canvas(canvas: Rect, src_w: u32, src_h: u32, r: CropRect) -> Rect {
-    let sx = canvas.width() / src_w as f32;
-    let sy = canvas.height() / src_h as f32;
-    Rect::from_min_size(
-        canvas.min + vec2(r.x * sx, r.y * sy),
-        vec2(r.w * sx, r.h * sy),
-    )
+/// Maps a source-pixel crop rect onto the on-screen rect the video frame
+/// is currently drawn into (`canvas`, the letterboxed display rect).
+pub fn to_canvas(canvas: Rf, src_w: u32, src_h: u32, r: CropRect) -> Rf {
+    let sx = canvas.w / src_w as f32;
+    let sy = canvas.h / src_h as f32;
+    Rf { x: canvas.x + r.x * sx, y: canvas.y + r.y * sy, w: r.w * sx, h: r.h * sy }
 }
 
-/// Inverse of `to_canvas` for a single point (used to hit-test the pointer).
-pub fn canvas_to_source_delta(canvas: Rect, src_w: u32, src_h: u32, canvas_delta: Vec2) -> Vec2 {
-    vec2(
-        canvas_delta.x / canvas.width() * src_w as f32,
-        canvas_delta.y / canvas.height() * src_h as f32,
-    )
+/// Converts a pointer delta in canvas/screen space into source pixels.
+pub fn canvas_to_source_delta(canvas: Rf, src_w: u32, src_h: u32, d: Pt) -> Pt {
+    Pt { x: d.x / canvas.w * src_w as f32, y: d.y / canvas.h * src_h as f32 }
 }
 
 /// Which handle (if any) `p` (in canvas/screen space) is close enough to
 /// interact with, given the crop rect's current canvas-space bounds.
 /// Corners win over edges win over the body (so a corner is grabbable even
 /// though it's technically also "near" two edges).
-pub fn hit_test(canvas_crop: Rect, p: Pos2, handle_r: f32) -> Option<Handle> {
+pub fn hit_test(canvas_crop: Rf, p: Pt, handle_r: f32) -> Option<Handle> {
     // On a small crop rect, full-size zones would swallow the whole body;
     // cap at a third of the shorter side so Move stays reachable.
-    let handle_r = handle_r.min(canvas_crop.width().min(canvas_crop.height()) / 3.0).max(4.0);
+    let handle_r = handle_r.min(canvas_crop.w.min(canvas_crop.h) / 3.0).max(4.0);
     let (l, r, t, b) = (canvas_crop.left(), canvas_crop.right(), canvas_crop.top(), canvas_crop.bottom());
     let near = |a: f32, v: f32| (a - v).abs() <= handle_r;
     let in_x = p.x >= l - handle_r && p.x <= r + handle_r;
@@ -103,7 +123,7 @@ pub fn hit_test(canvas_crop: Rect, p: Pos2, handle_r: f32) -> Option<Handle> {
 
 /// Applies a drag (already converted to source-pixel space) for the given
 /// handle, clamping the result to stay within the source frame.
-pub fn apply_drag(r: &mut CropRect, handle: Handle, delta: Vec2, src_w: f32, src_h: f32) {
+pub fn apply_drag(r: &mut CropRect, handle: Handle, delta: Pt, src_w: f32, src_h: f32) {
     let west  = |r: &mut CropRect, dx: f32| { let nx = (r.x + dx).min(r.x + r.w - MIN_SIZE).max(0.0); r.w += r.x - nx; r.x = nx; };
     let east  = |r: &mut CropRect, dx: f32| { r.w = (r.w + dx).clamp(MIN_SIZE, src_w - r.x); };
     let north = |r: &mut CropRect, dy: f32| { let ny = (r.y + dy).min(r.y + r.h - MIN_SIZE).max(0.0); r.h += r.y - ny; r.y = ny; };
@@ -125,45 +145,41 @@ pub fn apply_drag(r: &mut CropRect, handle: Handle, delta: Vec2, src_w: f32, src
     }
 }
 
-pub fn cursor_for(handle: Handle) -> egui::CursorIcon {
-    use egui::CursorIcon as C;
+pub fn cursor_for(handle: Handle) -> CursorStyle {
     match handle {
-        Handle::Move => C::Move,
-        Handle::N | Handle::S => C::ResizeVertical,
-        Handle::E | Handle::W => C::ResizeHorizontal,
-        Handle::Ne | Handle::Sw => C::ResizeNeSw,
-        Handle::Nw | Handle::Se => C::ResizeNwSe,
+        Handle::Move => CursorStyle::ClosedHand,
+        Handle::N | Handle::S => CursorStyle::ResizeUpDown,
+        Handle::E | Handle::W => CursorStyle::ResizeLeftRight,
+        Handle::Ne | Handle::Sw => CursorStyle::ResizeUpRightDownLeft,
+        Handle::Nw | Handle::Se => CursorStyle::ResizeUpLeftDownRight,
     }
 }
 
-/// Draws the crop overlay: dims everything outside the crop rect, then an
-/// accent border and a small square at each handle position.
-pub fn draw(
-    painter: &egui::Painter, canvas: Rect, canvas_crop: Rect, accent: egui::Color32,
-    active: Option<Handle>,
-) {
-    let dim = egui::Color32::from_black_alpha(140);
-    // Four bands covering the area outside canvas_crop, clipped to canvas.
-    painter.rect_filled(Rect::from_min_max(canvas.min, pos2(canvas.max.x, canvas_crop.min.y)), 0.0, dim); // top
-    painter.rect_filled(Rect::from_min_max(pos2(canvas.min.x, canvas_crop.max.y), canvas.max), 0.0, dim); // bottom
-    painter.rect_filled(Rect::from_min_max(pos2(canvas.min.x, canvas_crop.min.y), pos2(canvas_crop.min.x, canvas_crop.max.y)), 0.0, dim); // left
-    painter.rect_filled(Rect::from_min_max(pos2(canvas_crop.max.x, canvas_crop.min.y), pos2(canvas.max.x, canvas_crop.max.y)), 0.0, dim); // right
+/// Paints the crop overlay (call from a canvas paint callback): dims
+/// everything outside the crop rect, then an accent border and a small
+/// square at each handle position (white when active/hovered).
+pub fn paint(window: &mut Window, _cx: &mut App, canvas: Rf, c: Rf, accent: Hsla, active: Option<Handle>) {
+    let dim = gpui::rgba(0x0000008c);
+    let band = |x0: f32, y0: f32, x1: f32, y1: f32| Rf { x: x0, y: y0, w: (x1 - x0).max(0.0), h: (y1 - y0).max(0.0) }.to_bounds();
+    window.paint_quad(fill(band(canvas.left(), canvas.top(), canvas.right(), c.top()), dim));       // top
+    window.paint_quad(fill(band(canvas.left(), c.bottom(), canvas.right(), canvas.bottom()), dim)); // bottom
+    window.paint_quad(fill(band(canvas.left(), c.top(), c.left(), c.bottom()), dim));                // left
+    window.paint_quad(fill(band(c.right(), c.top(), canvas.right(), c.bottom()), dim));              // right
 
-    painter.rect_stroke(canvas_crop, 0.0, egui::Stroke::new(1.5_f32, accent));
+    let mut border = outline(c.to_bounds(), accent, BorderStyle::Solid);
+    border.border_widths = px(1.5).into();
+    window.paint_quad(border);
 
-    let hs = 7.0; // handle half-sizes
+    let hs = 7.0; // handle half-size
     let pts = [
-        (Handle::Nw, canvas_crop.left_top()), (Handle::Ne, canvas_crop.right_top()),
-        (Handle::Sw, canvas_crop.left_bottom()), (Handle::Se, canvas_crop.right_bottom()),
-        (Handle::N, pos2(canvas_crop.center().x, canvas_crop.top())),
-        (Handle::S, pos2(canvas_crop.center().x, canvas_crop.bottom())),
-        (Handle::W, pos2(canvas_crop.left(), canvas_crop.center().y)),
-        (Handle::E, pos2(canvas_crop.right(), canvas_crop.center().y)),
+        (Handle::Nw, c.left(), c.top()), (Handle::Ne, c.right(), c.top()),
+        (Handle::Sw, c.left(), c.bottom()), (Handle::Se, c.right(), c.bottom()),
+        (Handle::N, c.cx(), c.top()), (Handle::S, c.cx(), c.bottom()),
+        (Handle::W, c.left(), c.cy()), (Handle::E, c.right(), c.cy()),
     ];
-    for (h, p) in pts {
-        let r = Rect::from_center_size(p, vec2(hs * 2.0, hs * 2.0));
-        let fill = if active == Some(h) { egui::Color32::WHITE } else { accent };
-        painter.rect_filled(r, 2.0, fill);
-        painter.rect_stroke(r, 2.0, egui::Stroke::new(1.0_f32, egui::Color32::from_black_alpha(200)));
+    for (h, x, y) in pts {
+        let r = Rf { x: x - hs, y: y - hs, w: hs * 2.0, h: hs * 2.0 }.to_bounds();
+        let fill_c: Hsla = if active == Some(h) { gpui::white() } else { accent };
+        window.paint_quad(gpui::quad(r, px(2.0), fill_c, px(1.0), gpui::rgba(0x000000c8), BorderStyle::Solid));
     }
 }

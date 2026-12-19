@@ -24,6 +24,9 @@ use log::debug;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{px, size, App, AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions};
 
 /// Writes every log line to both stderr (if a console is attached) and the
 /// log file; a failed stderr write (no console) is ignored.
@@ -100,41 +103,44 @@ fn main() -> Result<()> {
         debug!("logging to {}", p.display());
     }
 
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
-        .expect("bundled icon-256.png should always decode");
+    let icon = image::load_from_memory(include_bytes!("../assets/icon-256.png"))
+        .map(|i| Arc::new(i.to_rgba8()))
+        .map_err(|e| log::warn!("window icon decode failed: {e}"))
+        .ok();
+    let title = format!("CUTV v{}  —  {filename}", updater::VERSION);
+    let (init_w, init_h) = (dw as f32, dh as f32 + 255.0);
 
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(format!("CUTV v{}  —  {filename}", updater::VERSION))
-            .with_inner_size([dw as f32, dh as f32 + 255.0])
-            .with_min_inner_size([360.0, 280.0])
-            .with_resizable(true)
-            .with_icon(icon),
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "CUTV",
-        options,
-        Box::new(move |cc| {
-            app::set_dark_visuals(&cc.egui_ctx);
-            // Requesting maximize via the viewport builder races with
-            // with_inner_size/with_min_inner_size on some backends and only
-            // partially maximizes; asking the real window after it exists
-            // is reliable.
-            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
-            let ctx = cc.egui_ctx.clone();
-            Ok(Box::new(app::CutvApp::new(
-                path,
-                info.duration,
-                info.fps,
-                info.width,
-                info.height,
-                ctx,
-            )))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe error: {e:?}"))
+    gpui_platform::application().run(move |cx: &mut App| {
+        debug!("gpui app launched");
+        // Restore size = the probed display size; the window opens maximized
+        // (same as the egui build's post-launch Maximized command).
+        let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Maximized(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
+            window_min_size: Some(size(px(360.0), px(280.0))),
+            is_resizable: true,
+            icon: icon.clone(),
+            ..Default::default()
+        };
+        let (path, info) = (path.clone(), info.clone());
+        cx.open_window(options, move |window, cx| {
+            cx.new(|cx| app::CutvApp::new(
+                path, info.duration, info.fps, info.width, info.height, window, cx,
+            ))
+        })
+        .detach_and_log_err(cx);
+        // Closing the (only) window quits; sweep proxy temp files on the way out.
+        cx.on_window_closed(|cx, _id| {
+            debug!("window closed: cleaning up proxies and quitting");
+            proxy::cleanup_all_proxies();
+            cx.quit();
+        })
+        .detach();
+        cx.activate(true);
+    });
+    debug!("gpui app exited");
+    Ok(())
 }
 
 fn resolve_path() -> Result<String> {

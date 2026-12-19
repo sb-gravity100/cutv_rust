@@ -5,8 +5,6 @@ edition = "2024"
 default-run = "cutv_rust"
 
 [dependencies]
-eframe      = "0.29"
-egui        = "0.29"
 rodio       = { version = "0.18", features = ["symphonia-mp3"] }
 anyhow      = "1"
 log         = "0.4"
@@ -30,6 +28,9 @@ ureq          = { version = "2", features = ["json"] }
 serde         = { version = "1", features = ["derive"] }
 base64        = "0.22"
 ed25519-dalek = "2"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = "0.25"
 
 [build-dependencies]
 winres = "0.1"

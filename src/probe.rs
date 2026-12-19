@@ -4,6 +4,7 @@ use ff::media;
 use log::debug;
 use std::sync::OnceLock;
 
+#[derive(Clone, Debug)]
 pub struct VideoInfo {
     pub duration: f64,
     pub fps:      f64,
