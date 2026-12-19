@@ -191,6 +191,16 @@ Bug: crop handles sometimes can't be grabbed. Cause: `ui_crop_overlay` hit-teste
 - [x] `crop.rs`: larger hit zone (14 px), shrunk automatically on small crops so the body stays grabbable; visible handles larger, with hover/active highlight.
 - [x] `FILE_INDEX.md` unchanged (no files added); `commits.md`.
 
+## Phase 14 — code review bug fixes (target v0.1.7, 2026-12-20)
+
+Whole-codebase review findings:
+
+- [ ] `app.rs`: error status truncation `&msg[..80]` panics when byte 80 falls inside a multi-byte UTF-8 char (non-ASCII paths/ffmpeg messages) — truncate by chars.
+- [ ] `player.rs`: `seek()` used `seek_simple`, which resets the playback rate to 1.0 — any seek/step after `set_speed` silently dropped preview speed. Store the rate and seek with it.
+- [ ] `app.rs`: global shortcuts (Space/I/O/M/G/Enter/,/.) fired while typing in the Export window's bitrate field — skip them when egui wants keyboard input.
+- [ ] `app.rs`: Enter/G/CUT/GIF during a running export started a second concurrent export sharing one progress bar — ignore new exports while one is busy.
+- [ ] `FILE_INDEX.md` unchanged (no files added); `commits.md`.
+
 ## Deferred (not scheduled)
 
 - yt-dlp URL download support.
