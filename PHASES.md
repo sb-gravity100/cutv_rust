@@ -200,6 +200,7 @@ Whole-codebase review findings:
 - [x] `app.rs`: global shortcuts (Space/I/O/M/G/Enter/,/.) fired while typing in the Export window's bitrate field — skip them when egui wants keyboard input.
 - [x] `app.rs`: Enter/G/CUT/GIF during a running export started a second concurrent export sharing one progress bar — ignore new exports while one is busy.
 - [x] `FILE_INDEX.md` unchanged (no files added); `commits.md`.
+- [x] `export.rs`/`gif.rs`: IN/OUT (from GStreamer, zero-based) were compared against raw libav pts, which include the container's start offset — cuts on MPEG-TS/some MKV sources landed late by that offset. Shift IN/OUT by the earliest audio/video stream `start_time` (`probe::start_offset`) before seeking/trimming.
 
 ## Deferred (not scheduled)
 
