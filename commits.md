@@ -1,8 +1,8 @@
-### `6d127a6` · 2026-12-20 · docs: plan GPUI + ffmpeg-next migration (Phase 15)
+### `8bc72f7` · 2026-12-20 · docs: plan GPUI + ffmpeg-next migration (Phase 15)
 - `PLAN.md`
 - `PHASES.md`
 
-### `ca4f1b5` · 2026-12-20 · wip(export): unwired audio-only cut scaffold
+### `01897d9` · 2026-12-20 · wip(export): unwired audio-only cut scaffold
 - `src/app.rs`
 - `src/crop.rs`
 - `src/export.rs`
