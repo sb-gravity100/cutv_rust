@@ -207,9 +207,9 @@ Whole-codebase review findings:
 See PLAN.md "Migration to GPUI + ffmpeg-next playback".
 
 - [x] 15a `Waker` callback replaces `egui::Context` in `proxy.rs`/`thumbs.rs`/`gif.rs`/`updater.rs`.
-- [ ] 15b `player.rs` rewritten on `ffmpeg-next` + `cpal` with the same public API (`DecodedFrame` becomes BGRA); GStreamer deps removed.
+- [x] 15b `player.rs` rewritten on `ffmpeg-next` + `cpal` with the same public API (`DecodedFrame` becomes BGRA); GStreamer deps removed.
 - [x] 15c `main.rs`/`app.rs`/`crop.rs` ported to GPUI: video surface, timeline + thumbnails + IN/OUT drag, transport/edit rows, status bar, export popup, speed popup, crop overlay, drag-and-drop, file picker, all keyboard shortcuts.
-  - Differences from the egui build: the Export modal uses option chips instead of combo boxes, and bitrate is a ±500 kbps stepper (GPUI has no built-in text field); no hover tooltips; the speed popup opens above the edit row; `TXT_DIM` is lighter (0x8a8a8a) for legibility. Frames still arrive as RGB24 from the GStreamer player and are converted to BGRA in `app.rs::frame_to_bgra` until 15b lands.
+  - Differences from the egui build: the Export modal uses option chips instead of combo boxes, and bitrate is a ±500 kbps stepper (GPUI has no built-in text field); no hover tooltips; the speed popup opens above the edit row; `TXT_DIM` is lighter (0x8a8a8a) for legibility. Frames arrive as BGRA from the ffmpeg-next player (15b) and go straight into a `RenderImage`.
   - Launch-checked with `cargo run --release -- sample.mp4` (window opens, thumbnails load, timeline scrub seeks, no panics). Playback/export not exercised by hand yet (15d).
 - [ ] 15d Integrate, `cargo build --release`, manual playback/seek/step/export check on a sample video.
 - [ ] 15e Docs: CLAUDE.md, FILE_INDEX.md, README.md, `.cargo/config.toml` comments, installer notes (no GStreamer runtime).

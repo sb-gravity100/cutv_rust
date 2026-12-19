@@ -1,418 +1,728 @@
-// Playback via GStreamer's `playbin` element, replacing both the earlier
-// libmpv child-window approach and the hand-rolled ffmpeg-next decode
-// thread + rodio audio player — see PLAN.md's "Architecture decision".
+// Playback via `ffmpeg-next` (decode) + `cpal` (audio output), replacing the
+// GStreamer `playbin` pipeline — see PLAN.md's "Migration to GPUI +
+// ffmpeg-next playback" (Phase 15b).
 //
-// playbin is a mature, battle-tested pipeline that owns demuxing, decoding,
-// audio/video clock sync, buffering, and seeking as one unit (the same
-// category of thing mpv gave us), but with a properly safe, idiomatic Rust
-// API via gstreamer-rs instead of mpv's async fire-and-forget command
-// string interface (the root cause of every mpv-era bug) or reimplementing
-// a video player's decode/pacing/sync logic by hand (the root cause of the
-// custom decoder's performance problems). Audio is playbin's own default
-// sink (autoaudiosink) — no separate AudioPlayer needed at all.
-//
-// Video frames are pulled from an appsink (via a small
-// `videoconvert ! appsink` bin set as playbin's video-sink) as raw RGB
-// buffers and handed to the caller to upload as an egui texture, same shape
-// as the previous decoders so app.rs's rendering code didn't need to change.
+// Design (chosen to avoid Approach 3's failure modes: black screen on load,
+// seek freezes, A/V drift):
+// - One decode thread owns the demuxer and both decoders. The UI-side
+//   `Player` talks to it only through a command channel plus a small shared
+//   state block; it never blocks on decode.
+// - Every `seek()` bumps a generation counter. `is_seeking()` stays true
+//   until a frame tagged with the latest generation reaches `poll()`. A
+//   seek in progress aborts as soon as a newer generation is requested, so
+//   a burst of seeks can't queue up behind each other.
+// - Frame-exact seek = demuxer seek to the keyframe before `t`, decode
+//   forward, drop frames before `t`, deliver the first frame at/after `t`
+//   — also while paused (so a fresh `Player` + paused seek always shows a
+//   frame: no black screen on load).
+// - Audio: decoder -> libavfilter graph (speed via atempo / asetrate, then
+//   `aformat` to packed f32 stereo at the device rate) -> a sample queue
+//   drained by the cpal callback. During playback the audio clock (samples
+//   actually consumed by the device) is master and video frames are
+//   presented against it; with no audio stream / no device, a wall clock.
+// - The UI-facing frame slot holds one frame; newer frames overwrite older
+//   ones (same "newest wins" as the old appsink max-buffers=1).
 
-use gstreamer as gst;
-use gstreamer::prelude::*;
-use gstreamer_app as gst_app;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use log::{debug, trace, warn};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use ffmpeg_next as ff;
+use ff::{format, frame, media, software::scaling};
+use log::{debug, error, info, trace, warn};
 
+/// One decoded video frame, ready for upload.
+///
+/// Pixel data is **BGRA** (4 bytes/pixel, tightly packed rows, `w*h*4`
+/// bytes) — changed from RGB in Phase 15b because GPUI's image path takes
+/// BGRA natively. egui callers must swizzle (see app.rs).
 pub struct DecodedFrame {
-    pub rgb: Vec<u8>,
+    pub bgra: Vec<u8>,
     pub w: u32,
     pub h: u32,
 }
 
-pub struct Player {
-    pipeline: gst::Element, // playbin
-    appsink: gst_app::AppSink,
+const AV_TIME_BASE: f64 = 1_000_000.0;
+/// Video frames decoded ahead of the clock during playback.
+const VQ_CAP: usize = 8;
+/// Hard cap on queued video frames even when audio is starving.
+const VQ_HARD_CAP: usize = 64;
+/// Seconds of device audio buffered ahead.
+const AQ_TARGET: f64 = 1.0;
+const AQ_LOW: f64 = 0.25;
+const AQ_HARD: f64 = 3.0;
 
+enum Cmd {
+    Play,
+    Pause,
+    Seek { t: f64, epoch: u64 },
+    SetSpeed(f64),
+    SetKeepPitch(bool),
+    Quit,
+}
+
+/// State the decode thread publishes for the UI thread.
+struct UiShared {
+    frame: Option<(u64, DecodedFrame)>,
+    pos_gen: u64,
+    pos: f64,
+    duration: f64,
+}
+
+/// State shared between the decode thread and the cpal callback.
+struct AudioShared {
+    queue: VecDeque<f32>, // interleaved stereo f32 at device rate
+    consumed: u64,        // stereo frames consumed since `anchor_t`
+    anchor_t: f64,
+    speed: f64,
+    playing: bool,
+    eof: bool,            // source audio exhausted: keep the clock running on silence
+}
+
+impl AudioShared {
+    fn clock(&self, dev_rate: u32) -> f64 {
+        self.anchor_t + self.consumed as f64 / dev_rate as f64 * self.speed
+    }
+    fn reset(&mut self, t: f64) {
+        self.queue.clear();
+        self.consumed = 0;
+        self.anchor_t = t;
+        self.eof = false;
+    }
+}
+
+pub struct Player {
     pub duration: f64,
     pub position: f64,
     pub paused: bool,
     fps: f64,
-    // Current playback rate (set_speed). Every seek must carry it: a plain
-    // seek_simple resets the pipeline rate to 1.0.
-    rate: f64,
 
-    // True from the moment seek() is called until the next frame actually
-    // arrives via poll(). seek() (SeekFlags::ACCURATE) always decodes
-    // forward from the keyframe before the target to land exactly on it —
-    // cheap on the short-GOP scrub proxy (proxy.rs) this app plays back
-    // through, but never instantaneous. Without this gate, a rapid burst
-    // of seeks (held frame-stepping, or a fast timeline drag) each
-    // interrupt the previous one before it can land, so nothing ever
-    // completes. See app.rs's service_frame_hold and ui_timeline, both of
-    // which check this before issuing another seek.
+    cmd_tx: Sender<Cmd>,
+    ui: Arc<Mutex<UiShared>>,
+    latest_gen: Arc<AtomicU64>,
+    muted: Arc<AtomicBool>,
+    // True from seek() until a frame of the latest generation arrives via
+    // poll(). app.rs's held frame-stepping and timeline drag check this
+    // before issuing another seek so each one actually lands.
     seeking: bool,
-    seek_issued_at: Option<std::time::Instant>, // for logging real seek->frame latency
+    seek_issued_at: Option<Instant>,
+    _stream: Option<cpal::Stream>, // must stay alive for audio output
 }
 
 impl Player {
     pub fn new(path: &str, duration: f64, fps: f64) -> Self {
-        if let Err(e) = gst::init() {
-            warn!("gstreamer init failed: {e}");
-        }
+        info!("Player::new path={path} duration={duration:.3} fps={fps:.3}");
+        let ui = Arc::new(Mutex::new(UiShared { frame: None, pos_gen: 0, pos: 0.0, duration }));
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let muted = Arc::new(AtomicBool::new(false));
+        let audio = Arc::new(Mutex::new(AudioShared {
+            queue: VecDeque::new(), consumed: 0, anchor_t: 0.0, speed: 1.0, playing: false, eof: false,
+        }));
 
-        // filename_to_uri requires an absolute path (fails outright on a
-        // relative one like "sample.mp4", which main.rs's cwd auto-detect
-        // hands us) — canonicalize first.
-        let abs_path = std::fs::canonicalize(path)
-            .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string())
-            .unwrap_or_else(|e| {
-                warn!("canonicalize({path}) failed: {e}, using the path as-is");
-                path.to_string()
-            });
-        let uri = match gst::glib::filename_to_uri(&abs_path, None) {
-            Ok(u) => u.to_string(),
+        let (stream, dev_rate) = match open_audio(audio.clone(), muted.clone()) {
+            Ok((s, r)) => (Some(s), Some(r)),
             Err(e) => {
-                warn!("filename_to_uri({abs_path}) failed: {e}, falling back to a manual file:// URI");
-                format!("file:///{}", abs_path.replace('\\', "/"))
+                warn!("Player: no audio output ({e}); video will run on a wall clock");
+                (None, None)
             }
         };
 
-        let pipeline = gst::ElementFactory::make("playbin")
-            .property("uri", &uri)
-            .build()
-            .expect("no 'playbin' element — is GStreamer's plugins-base installed?");
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let ctx = DecodeCtx {
+            path: path.to_string(), fps: fps.max(1.0), ui: ui.clone(), latest_gen: latest_gen.clone(),
+            audio, dev_rate,
+        };
+        thread::Builder::new()
+            .name("cutv-decode".into())
+            .spawn(move || {
+                if let Err(e) = decode_thread(ctx, cmd_rx) {
+                    error!("decode thread failed: {e:#}");
+                }
+                debug!("decode thread exited");
+            })
+            .expect("spawn decode thread");
 
-        // Colorspace conversion (planar YUV from the decoder -> interleaved
-        // RGB for egui) prefers the GPU (D3D11) path: it's faster still
-        // (~640fps vs ~175fps measured for a 2340x1080 source, now that
-        // vcpkg-overlay/gstreamer's ORC fix makes CPU videoconvert fast
-        // too — see PLAN.md's "low-FPS investigation") and offloads work
-        // from the CPU entirely. d3d11upload is a no-op if the decoder
-        // already produced a D3D11 surface (it does, when d3d11h264dec
-        // auto-wins decodebin's element-ranking). Falls back to plain
-        // `videoconvert` on a machine with no D3D11 device — a solid
-        // fallback now, not just "won't hang", now that ORC is enabled.
-        //
-        // max-buffers=1 drop=true caps the appsink's internal queue at one
-        // frame and discards overflow instead of queuing it (default is
-        // unlimited) — poll()'s doc comment already assumed this ("appsink
-        // drops old ones for us"), but nothing actually enforced it. At 1x
-        // playback, push and poll() cadence stayed close enough that the
-        // gap never showed; Player::set_speed() (rate > 1) pushes frames
-        // faster than poll() (once per UI frame) can necessarily drain, and
-        // on a large-resolution source each queued raw RGB frame is tens of
-        // MB — without this cap that backlog grows unbounded, which is
-        // what a high playback rate on a big file was observed to do.
-        let video_sink_bin = gst::parse::bin_from_description(
-            "d3d11upload ! d3d11convert ! video/x-raw(memory:D3D11Memory),format=RGB ! \
-             d3d11download ! appsink name=cutv_sink caps=video/x-raw,format=RGB sync=true \
-             max-buffers=1 drop=true",
-            true,
-        )
-        .or_else(|e| {
-            warn!("D3D11 video sink unavailable ({e}), falling back to CPU videoconvert");
-            gst::parse::bin_from_description(
-                "videoconvert ! appsink name=cutv_sink caps=video/x-raw,format=RGB sync=true \
-                 max-buffers=1 drop=true",
-                true,
-            )
-        })
-        .expect("failed to build a video-sink bin (neither D3D11 nor videoconvert worked)");
-        let appsink = video_sink_bin
-            .by_name("cutv_sink")
-            .expect("appsink not found in bin")
-            .downcast::<gst_app::AppSink>()
-            .expect("cutv_sink is not an AppSink");
-        pipeline.set_property("video-sink", &video_sink_bin);
+        let mut p = Player {
+            duration, position: 0.0, paused: true, fps: fps.max(1.0),
+            cmd_tx, ui, latest_gen, muted, seeking: false, seek_issued_at: None, _stream: stream,
+        };
+        // Preroll: a paused seek to 0 delivers the first frame immediately.
+        p.seek(0.0);
+        p
+    }
 
-        if let Err(e) = pipeline.set_state(gst::State::Paused) {
-            warn!("playbin set_state(Paused) failed: {e}");
-        }
-        // Block until the pipeline actually finishes prerolling (reaches
-        // PAUSED) — set_state() alone returns as soon as the change is
-        // accepted, often well before preroll completes, and seeking before
-        // that point reliably fails ("Failed to seek"). Matters most when
-        // swapping Player over to the scrub proxy mid-playback (app.rs),
-        // where we need to seek to the resume position immediately after
-        // construction.
-        let (result, state, _pending) = pipeline.state(gst::ClockTime::from_seconds(5));
-        debug!("player: preroll wait -> {result:?}, state={state:?}");
-
-        debug!("player ready (playbin)");
-        Player {
-            pipeline, appsink, duration, position: 0.0, paused: true,
-            fps: fps.max(1.0), rate: 1.0, seeking: false, seek_issued_at: None,
+    fn send(&self, c: Cmd) {
+        if self.cmd_tx.send(c).is_err() {
+            warn!("Player: decode thread is gone; command dropped");
         }
     }
 
     pub fn play(&mut self) {
-        debug!("play() called, current state={:?}", self.pipeline.current_state());
-        let t0 = std::time::Instant::now();
-        if let Err(e) = self.pipeline.set_state(gst::State::Playing) {
-            warn!("play() failed: {e}");
-            return;
-        }
-        debug!("play(): set_state(Playing) returned in {:?}", t0.elapsed());
+        debug!("play() at {:.3}", self.position);
         self.paused = false;
+        self.send(Cmd::Play);
     }
 
     pub fn pause(&mut self) {
-        debug!("pause() called, current state={:?}", self.pipeline.current_state());
-        let t0 = std::time::Instant::now();
-        if let Err(e) = self.pipeline.set_state(gst::State::Paused) {
-            warn!("pause() failed: {e}");
-            return;
-        }
-        debug!("pause(): set_state(Paused) returned in {:?}", t0.elapsed());
+        debug!("pause() at {:.3}", self.position);
         self.paused = true;
+        self.send(Cmd::Pause);
     }
 
-    /// Frame-exact seek — correct for edit points (IN/OUT, frame stepping),
-    /// costs real decode time proportional to GOP length.
+    /// Frame-exact seek; works paused or playing.
     pub fn seek(&mut self, t: f64) {
-        let t = t.clamp(0.0, self.duration);
-        let pos = gst::ClockTime::from_nseconds((t * 1_000_000_000.0) as u64);
-        debug!("seek({t:.3}) -> {pos} rate={}", self.rate);
-        let t0 = std::time::Instant::now();
-        if let Err(e) = self.pipeline.seek(
-            self.rate,
-            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-            gst::SeekType::Set,
-            pos,
-            gst::SeekType::End,
-            gst::ClockTime::ZERO,
-        ) {
-            warn!("seek({t:.3}) failed: {e}");
-        } else {
-            self.seeking = true;
-            self.seek_issued_at = Some(std::time::Instant::now());
-        }
-        debug!("seek({t:.3}): seek_simple returned in {:?}", t0.elapsed());
+        let t = if self.duration > 0.0 { t.clamp(0.0, self.duration) } else { t.max(0.0) };
+        let epoch = self.latest_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        debug!("seek({t:.3}) epoch={epoch}");
+        self.seeking = true;
+        self.seek_issued_at = Some(Instant::now());
         self.position = t;
+        self.send(Cmd::Seek { t, epoch });
     }
 
-    /// True while a seek issued via `seek()` hasn't yet produced a new
-    /// frame. See the `seeking` field doc for why this matters for held
-    /// frame-stepping and dragging the timeline.
     pub fn is_seeking(&self) -> bool {
         self.seeking
     }
 
-    /// Only steps cleanly while paused. Implemented as a frame-exact seek
-    /// (position ± n/fps) rather than GStreamer's native step event: step
-    /// support/behavior varies across decoder elements, while accurate
-    /// seeking is universally supported and just as fast for a 1-frame nudge.
+    /// Pauses, then seeks exactly ±n frames.
     pub fn step_frames(&mut self, n: i32) {
         if !self.paused {
             self.pause();
         }
-        let target = (self.position + n as f64 / self.fps).clamp(0.0, self.duration);
+        let target = (self.position + n as f64 / self.fps).clamp(0.0, self.duration.max(0.0));
+        debug!("step_frames({n}) {:.3} -> {target:.3}", self.position);
         self.seek(target);
     }
 
+    /// Zeroes output samples; the audio clock keeps running.
     pub fn set_mute(&mut self, m: bool) {
-        self.pipeline.set_property("mute", m);
+        debug!("set_mute({m})");
+        self.muted.store(m, Ordering::Relaxed);
     }
 
-    /// Changes playback rate in place, keeping the current position.
-    /// playbin has no settable "rate" property — GStreamer only exposes
-    /// speed changes through a rate-seek (same mechanism `seek()` uses,
-    /// just with `rate` != 1.0 and `SeekType::Set`/`SeekType::End` instead
-    /// of an explicit stop position), so this costs the same
-    /// keyframe-forward-decode as a normal seek and goes through the same
-    /// `seeking` gate.
+    /// Changes playback rate, keeping the current position (re-seeks so the
+    /// audio filter graph restarts cleanly).
     pub fn set_speed(&mut self, rate: f64) {
         let rate = rate.clamp(0.1, 10.0);
-        let pos = gst::ClockTime::from_nseconds((self.position * 1_000_000_000.0) as u64);
-        debug!("set_speed({rate}) at pos={pos}");
-        if let Err(e) = self.pipeline.seek(
-            rate,
-            gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
-            gst::SeekType::Set,
-            pos,
-            gst::SeekType::End,
-            gst::ClockTime::ZERO,
-        ) {
-            warn!("set_speed({rate}) failed: {e}");
-            return;
-        }
-        self.rate = rate;
-        self.seeking = true;
-        self.seek_issued_at = Some(std::time::Instant::now());
-    }
-
-    /// Toggles pitch-preserving time-stretch for preview audio. A rate-seek
-    /// alone (`set_speed`) resamples audio along with video — pitch shifts
-    /// with speed, tape/vinyl-style. playbin has no property for this
-    /// either; the fix is inserting `scaletempo` (WSOLA time-stretch, no
-    /// pitch shift) into the audio path via playbin's `audio-filter` slot,
-    /// vs. `identity` (no-op passthrough) when pitch should shift with speed.
-    pub fn set_keep_pitch(&mut self, keep: bool) {
-        let factory = if keep { "scaletempo" } else { "identity" };
-        let filter = match gst::ElementFactory::make(factory).build() {
-            Ok(f) => f,
-            Err(e) => {
-                warn!("set_keep_pitch({keep}): failed to build '{factory}': {e}");
-                return;
-            }
-        };
-        // playbin only wires `audio-filter` into the pipeline when it builds
-        // its audio sink bin, which happens on the NULL/READY -> PAUSED
-        // transition — setting the property while already PAUSED/PLAYING
-        // (i.e. every call after the very first) is a silent no-op with no
-        // error. Drop to READY (tears down and re-links the sink bins, but
-        // keeps the loaded `uri`) to force a rebuild, then restore position
-        // and play state.
-        let was_playing = !self.paused;
+        debug!("set_speed({rate}) at {:.3}", self.position);
+        self.send(Cmd::SetSpeed(rate));
         let pos = self.position;
-        if let Err(e) = self.pipeline.set_state(gst::State::Ready) {
-            warn!("set_keep_pitch({keep}): set_state(Ready) failed: {e}");
-            return;
-        }
-        self.pipeline.set_property("audio-filter", &filter);
-        if let Err(e) = self.pipeline.set_state(gst::State::Paused) {
-            warn!("set_keep_pitch({keep}): set_state(Paused) failed: {e}");
-            return;
-        }
-        let (result, state, _) = self.pipeline.state(gst::ClockTime::from_seconds(5));
-        debug!("set_keep_pitch({keep}) -> audio-filter={factory}, reconfigure -> {result:?}, state={state:?}");
         self.seek(pos);
-        if was_playing {
-            self.play();
-        }
     }
 
-    /// Refresh position/duration and return the most recent decoded frame
-    /// (if any arrived since the last poll — appsink drops old ones for us
-    /// since we only pull the latest). Call once per UI frame.
+    /// true: atempo (pitch preserved); false: asetrate (pitch follows speed).
+    pub fn set_keep_pitch(&mut self, keep: bool) {
+        debug!("set_keep_pitch({keep}) at {:.3}", self.position);
+        self.send(Cmd::SetKeepPitch(keep));
+        let pos = self.position;
+        self.seek(pos);
+    }
+
+    /// Refresh position/duration and return the newest frame produced since
+    /// the last poll, if any. Call once per UI frame.
     pub fn poll(&mut self) -> Option<DecodedFrame> {
-        let t_poll = std::time::Instant::now();
-
-        let t_pos = std::time::Instant::now();
-        let pos_q = self.pipeline.query_position::<gst::ClockTime>();
-        if let Some(pos) = pos_q {
-            self.position = pos.nseconds() as f64 / 1_000_000_000.0;
+        let latest = self.latest_gen.load(Ordering::SeqCst);
+        let mut ui = self.ui.lock().unwrap();
+        if ui.duration > 0.0 {
+            self.duration = ui.duration;
         }
-        let dt_pos = t_pos.elapsed();
-
-        let t_dur = std::time::Instant::now();
-        let dur_q = self.pipeline.query_duration::<gst::ClockTime>();
-        if let Some(dur) = dur_q {
-            let secs = dur.nseconds() as f64 / 1_000_000_000.0;
-            if secs > 0.0 {
-                self.duration = secs;
-            }
+        if ui.pos_gen == latest {
+            self.position = ui.pos;
         }
-        let dt_dur = t_dur.elapsed();
-
-        let state = self.pipeline.current_state();
-        trace!(
-            "poll: state={state:?} pos_query={:?}({dt_pos:?}) dur_query={:?}({dt_dur:?})",
-            pos_q.map(|c| c.to_string()), dur_q.map(|c| c.to_string()),
-        );
-
-        let t_pull = std::time::Instant::now();
-        let mut latest = None;
-        let mut n = 0;
-        loop {
-            let t_one = std::time::Instant::now();
-            // appsink delivers a frame two different ways depending on
-            // pipeline state: a PREROLL buffer while PAUSED (initial load,
-            // and every seek issued while paused — i.e. essentially all of
-            // scrubbing/stepping), or a regular SAMPLE while PLAYING.
-            // try_pull_sample() alone only ever catches the latter — we
-            // were missing every paused-state frame entirely (frame 0 never
-            // rendering on load, and the display looking frozen after any
-            // seek while paused, were both this).
-            let pulled = self.appsink.try_pull_preroll(gst::ClockTime::ZERO)
-                .or_else(|| self.appsink.try_pull_sample(gst::ClockTime::ZERO));
-            match pulled {
-                Some(sample) => {
-                    trace!("poll: pulled #{n} took {:?}", t_one.elapsed());
-                    let t_conv = std::time::Instant::now();
-                    latest = sample_to_frame(&sample);
-                    trace!("poll: sample_to_frame #{n} took {:?}", t_conv.elapsed());
-                    n += 1;
-                }
-                None => break,
-            }
+        let (epoch, f) = ui.frame.take()?;
+        drop(ui);
+        if epoch != latest {
+            trace!("poll: dropping stale frame epoch={epoch} latest={latest}");
+            return None;
         }
-        let dt_pull = t_pull.elapsed();
-
-        if latest.is_some() {
+        if self.seeking {
             self.seeking = false;
-            if let Some(issued) = self.seek_issued_at.take() {
-                debug!("seek->frame latency: {:?}", issued.elapsed());
+            if let Some(t0) = self.seek_issued_at.take() {
+                debug!("seek landed epoch={epoch} in {:?}", t0.elapsed());
             }
-            trace!(
-                "poll: TOTAL {:?}  (pos={dt_pos:?} dur={dt_dur:?} pull_loop={dt_pull:?} n_samples={n})",
-                t_poll.elapsed(),
-            );
-        } else {
-            trace!("poll: no new sample  (total {:?})", t_poll.elapsed());
         }
-        latest
+        trace!("poll: frame {}x{} pos={:.3}", f.w, f.h, self.position);
+        Some(f)
     }
-}
-
-fn sample_to_frame(sample: &gst::Sample) -> Option<DecodedFrame> {
-    let t0 = std::time::Instant::now();
-    let buffer = match sample.buffer() {
-        Some(b) => b,
-        None => {
-            warn!("sample_to_frame: sample had no buffer");
-            return None;
-        }
-    };
-    let caps = match sample.caps() {
-        Some(c) => c,
-        None => {
-            warn!("sample_to_frame: sample had no caps");
-            return None;
-        }
-    };
-    let info = match gstreamer_video::VideoInfo::from_caps(caps) {
-        Ok(i) => i,
-        Err(e) => {
-            warn!("sample_to_frame: VideoInfo::from_caps failed: {e}");
-            return None;
-        }
-    };
-    let t_caps = t0.elapsed();
-
-    let t_map_start = std::time::Instant::now();
-    let map = match buffer.map_readable() {
-        Ok(m) => m,
-        Err(e) => {
-            warn!("sample_to_frame: buffer.map_readable failed: {e}");
-            return None;
-        }
-    };
-    let t_map = t_map_start.elapsed();
-
-    let w = info.width();
-    let h = info.height();
-    let stride = info.stride()[0] as usize;
-    let src = map.as_slice();
-
-    let t_copy_start = std::time::Instant::now();
-    let mut rgb = Vec::with_capacity(w as usize * h as usize * 3);
-    for row in 0..h as usize {
-        let start = row * stride;
-        rgb.extend_from_slice(&src[start..start + w as usize * 3]);
-    }
-    let t_copy = t_copy_start.elapsed();
-
-    trace!(
-        "sample_to_frame: {w}x{h} stride={stride} format={:?} caps_parse={t_caps:?} map={t_map:?} row_copy={t_copy:?} buf_size={}",
-        info.format(), map.size(),
-    );
-
-    Some(DecodedFrame { rgb, w, h })
 }
 
 impl Drop for Player {
     fn drop(&mut self) {
-        let _ = self.pipeline.set_state(gst::State::Null);
-        debug!("player (playbin) stopped");
+        debug!("Player dropped; stopping decode thread");
+        self.latest_gen.fetch_add(1, Ordering::SeqCst); // abort any in-flight seek
+        let _ = self.cmd_tx.send(Cmd::Quit);
     }
+}
+
+// ── Audio output ──────────────────────────────────────────────────────────────
+
+fn open_audio(audio: Arc<Mutex<AudioShared>>, muted: Arc<AtomicBool>) -> anyhow::Result<(cpal::Stream, u32)> {
+    let host = cpal::default_host();
+    let device = host.default_output_device().ok_or_else(|| anyhow::anyhow!("no default output device"))?;
+    let cfg = device.default_output_config()?;
+    let rate = cfg.sample_rate().0;
+    let channels = cfg.channels() as usize;
+    info!("audio: device={:?} rate={rate} channels={channels} fmt={:?}",
+        device.name().unwrap_or_default(), cfg.sample_format());
+    let config: cpal::StreamConfig = cfg.config();
+    let stream = device.build_output_stream(
+        &config,
+        move |data: &mut [f32], _| {
+            let mute = muted.load(Ordering::Relaxed);
+            let mut a = audio.lock().unwrap();
+            for out in data.chunks_mut(channels) {
+                let (l, r) = if !a.playing {
+                    (0.0, 0.0)
+                } else if a.queue.len() >= 2 {
+                    a.consumed += 1;
+                    (a.queue.pop_front().unwrap(), a.queue.pop_front().unwrap())
+                } else {
+                    // Underrun: only advance the clock once source audio is over,
+                    // otherwise the clock waits for decode (video waits with it).
+                    if a.eof { a.consumed += 1; }
+                    (0.0, 0.0)
+                };
+                let (l, r) = if mute { (0.0, 0.0) } else { (l, r) };
+                for (i, s) in out.iter_mut().enumerate() {
+                    *s = match i { 0 => l, 1 => r, _ => 0.0 };
+                }
+                if channels == 1 { out[0] = (l + r) * 0.5; }
+            }
+        },
+        |e| warn!("audio stream error: {e}"),
+        None,
+    )?;
+    stream.play()?;
+    Ok((stream, rate))
+}
+
+// ── Decode thread ─────────────────────────────────────────────────────────────
+
+struct DecodeCtx {
+    path: String,
+    fps: f64,
+    ui: Arc<Mutex<UiShared>>,
+    latest_gen: Arc<AtomicU64>,
+    audio: Arc<Mutex<AudioShared>>,
+    dev_rate: Option<u32>,
+}
+
+struct QueuedFrame {
+    t: f64,
+    frame: DecodedFrame,
+}
+
+struct AudioPath {
+    index: usize,
+    tb: ff::Rational,
+    decoder: ff::decoder::Audio,
+    graph: ff::filter::Graph,
+}
+
+struct Decoder {
+    ictx: format::context::Input,
+    v_index: usize,
+    v_tb: ff::Rational,
+    vdec: ff::decoder::Video,
+    scaler: Option<(scaling::Context, ff::format::Pixel, u32, u32)>,
+    audio: Option<AudioPath>,
+    eof: bool,
+    last: Option<QueuedFrame>, // most recent converted frame (seek-past-end fallback)
+}
+
+fn secs(ts: i64, tb: ff::Rational) -> f64 {
+    ts as f64 * tb.numerator() as f64 / tb.denominator() as f64
+}
+
+fn build_audio_graph(dec: &ff::decoder::Audio, tb: ff::Rational, speed: f64, keep_pitch: bool, dev_rate: u32)
+    -> anyhow::Result<ff::filter::Graph>
+{
+    let mut graph = ff::filter::Graph::new();
+    let mut layout = dec.channel_layout().bits();
+    if layout == 0 {
+        layout = ff::ChannelLayout::default(dec.channels() as i32).bits();
+    }
+    let args = format!(
+        "time_base={}/{}:sample_rate={}:sample_fmt={}:channel_layout=0x{:x}",
+        tb.numerator(), tb.denominator(), dec.rate(), dec.format().name(), layout,
+    );
+    let speed_spec = if (speed - 1.0).abs() < 1e-6 {
+        "anull".to_string()
+    } else if keep_pitch {
+        crate::probe::atempo_chain(speed)
+    } else {
+        let sr = dec.rate();
+        format!("asetrate={},aresample={sr}", (sr as f64 * speed).round() as u32)
+    };
+    let spec = format!("{speed_spec},aformat=sample_fmts=flt:sample_rates={dev_rate}:channel_layouts=stereo");
+    debug!("audio graph: in=[{args}] spec=[{spec}]");
+    graph.add(&ff::filter::find("abuffer").ok_or_else(|| anyhow::anyhow!("no abuffer"))?, "in", &args)?;
+    graph.add(&ff::filter::find("abuffersink").ok_or_else(|| anyhow::anyhow!("no abuffersink"))?, "out", "")?;
+    graph.output("in", 0)?.input("out", 0)?.parse(&spec)?;
+    graph.validate()?;
+    Ok(graph)
+}
+
+fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
+    ff::init()?;
+    let ictx = format::input(&ctx.path)?;
+    let v_index = ictx.streams().best(media::Type::Video)
+        .ok_or_else(|| anyhow::anyhow!("no video stream"))?.index();
+    let vs = ictx.stream(v_index).unwrap();
+    let v_tb = vs.time_base();
+    let vdec = ff::codec::context::Context::from_parameters(vs.parameters())?.decoder().video()?;
+    let container_dur = ictx.duration();
+    if container_dur > 0 {
+        ctx.ui.lock().unwrap().duration = container_dur as f64 / AV_TIME_BASE;
+    }
+
+    let mut speed = 1.0;
+    let mut keep_pitch = true;
+
+    let audio = match (ctx.dev_rate, ictx.streams().best(media::Type::Audio)) {
+        (Some(dev_rate), Some(s)) => {
+            let index = s.index();
+            let tb = s.time_base();
+            let res = ff::codec::context::Context::from_parameters(s.parameters())
+                .and_then(|c| c.decoder().audio())
+                .map_err(anyhow::Error::from)
+                .and_then(|d| build_audio_graph(&d, tb, speed, keep_pitch, dev_rate).map(|g| (d, g)));
+            match res {
+                Ok((decoder, graph)) => Some(AudioPath { index, tb, decoder, graph }),
+                Err(e) => { warn!("audio decode disabled: {e:#}"); None }
+            }
+        }
+        (None, _) => None,
+        (_, None) => { debug!("source has no audio stream; wall clock"); None }
+    };
+    let audio_clock = audio.is_some();
+    info!("decode: video {}x{} {:?} tb={v_tb} audio={} clock={}",
+        vdec.width(), vdec.height(), vdec.format(), audio_clock, if audio_clock { "audio" } else { "wall" });
+
+    let mut d = Decoder { ictx, v_index, v_tb, vdec, scaler: None, audio, eof: false, last: None };
+    let dev_rate = ctx.dev_rate.unwrap_or(48_000);
+
+    let mut playing = false;
+    let mut epoch: u64 = 0;
+    let mut pending_seek: Option<(f64, u64)> = None;
+    let mut vq: VecDeque<QueuedFrame> = VecDeque::new();
+    // Wall clock (used when !audio_clock).
+    let mut wall_anchor_t = 0.0;
+    let mut wall_anchor = Instant::now();
+    let mut graph_dirty = false;
+
+    let clock = |playing: bool, wall_anchor_t: f64, wall_anchor: Instant, speed: f64| -> f64 {
+        if audio_clock {
+            ctx.audio.lock().unwrap().clock(dev_rate)
+        } else if playing {
+            wall_anchor_t + wall_anchor.elapsed().as_secs_f64() * speed
+        } else {
+            wall_anchor_t
+        }
+    };
+
+    loop {
+        // ── Commands ──
+        let first = if playing || pending_seek.is_some() {
+            rx.try_recv().ok()
+        } else {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(c) => Some(c),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return Ok(()),
+            }
+        };
+        let mut cmds: Vec<Cmd> = first.into_iter().collect();
+        cmds.extend(rx.try_iter());
+        for c in cmds {
+            match c {
+                Cmd::Quit => { debug!("decode: quit"); return Ok(()); }
+                Cmd::Play => {
+                    debug!("decode: play");
+                    if !playing {
+                        playing = true;
+                        wall_anchor = Instant::now();
+                        ctx.audio.lock().unwrap().playing = true;
+                    }
+                }
+                Cmd::Pause => {
+                    debug!("decode: pause");
+                    if playing {
+                        wall_anchor_t = clock(true, wall_anchor_t, wall_anchor, speed);
+                        playing = false;
+                        ctx.audio.lock().unwrap().playing = false;
+                    }
+                }
+                Cmd::Seek { t, epoch: g } => pending_seek = Some((t, g)), // newest wins
+                Cmd::SetSpeed(s) => { speed = s; graph_dirty = true; }
+                Cmd::SetKeepPitch(k) => { keep_pitch = k; graph_dirty = true; }
+            }
+        }
+
+        // ── Seek ──
+        if let Some((t, g)) = pending_seek.take() {
+            epoch = g;
+            // Always rebuild: atempo/aresample hold pre-seek samples internally.
+            if graph_dirty || d.audio.is_some() {
+                if let Some(a) = d.audio.as_mut() {
+                    match build_audio_graph(&a.decoder, a.tb, speed, keep_pitch, dev_rate) {
+                        Ok(gr) => a.graph = gr,
+                        Err(e) => warn!("audio graph rebuild failed: {e:#}"),
+                    }
+                }
+                graph_dirty = false;
+            }
+            vq.clear();
+            {
+                let mut a = ctx.audio.lock().unwrap();
+                a.reset(t);
+                a.speed = speed;
+            }
+            wall_anchor_t = t;
+            wall_anchor = Instant::now();
+            let t0 = Instant::now();
+            match seek_exact(&mut d, &ctx, t, g, &mut vq) {
+                SeekResult::Landed(f) => {
+                    debug!("decode: seek epoch={g} t={t:.3} landed at {:.3} in {:?}", f.t, t0.elapsed());
+                    // Report the landed frame's own pts so step_frames stays on the frame grid.
+                    let pos = f.t.max(0.0);
+                    wall_anchor_t = pos;
+                    ctx.audio.lock().unwrap().anchor_t = pos;
+                    publish(&ctx, g, pos, f.frame);
+                }
+                SeekResult::Superseded => {
+                    debug!("decode: seek epoch={g} superseded after {:?}", t0.elapsed());
+                }
+                SeekResult::Failed => {
+                    warn!("decode: seek epoch={g} t={t:.3} produced no frame");
+                    // Unblock is_seeking(): re-send the last frame we have, if any.
+                    if let Some(l) = d.last.as_ref() {
+                        let copy = DecodedFrame { bgra: l.frame.bgra.clone(), w: l.frame.w, h: l.frame.h };
+                        publish(&ctx, g, t, copy);
+                    }
+                }
+            }
+            continue;
+        }
+
+        if !playing {
+            continue;
+        }
+
+        // ── Fill queues ──
+        loop {
+            if d.eof { break; }
+            let aq = ctx.audio.lock().unwrap().queue.len() as f64 / 2.0 / dev_rate as f64;
+            let want = if audio_clock {
+                (vq.len() < VQ_CAP && aq < AQ_HARD) || (aq < AQ_LOW && vq.len() < VQ_HARD_CAP)
+                    || (vq.len() < 2 && aq < AQ_TARGET * 2.0)
+            } else {
+                vq.len() < VQ_CAP
+            };
+            if !want { break; }
+            if let Err(e) = read_and_decode(&mut d, &ctx, &mut vq, None) {
+                warn!("decode: read error: {e:#}");
+                break;
+            }
+            if ctx.latest_gen.load(Ordering::SeqCst) != epoch { break; }
+        }
+        if d.eof && d.audio.is_some() {
+            let mut a = ctx.audio.lock().unwrap();
+            if !a.eof { debug!("decode: audio EOF; clock continues on silence"); a.eof = true; }
+        }
+
+        // ── Present ──
+        let now = clock(playing, wall_anchor_t, wall_anchor, speed);
+        let mut chosen = None;
+        let mut dropped = 0;
+        while vq.front().is_some_and(|f| f.t <= now) {
+            if chosen.is_some() { dropped += 1; }
+            chosen = vq.pop_front();
+        }
+        if dropped > 0 { trace!("present: dropped {dropped} late frames at clock {now:.3}"); }
+        let pos = if d.eof && vq.is_empty() { now.min(ctx.ui.lock().unwrap().duration.max(now)) } else { now };
+        match chosen {
+            Some(f) => {
+                trace!("present: frame t={:.3} clock={now:.3}", f.t);
+                publish(&ctx, epoch, pos, f.frame);
+            }
+            None => {
+                let mut ui = ctx.ui.lock().unwrap();
+                ui.pos_gen = epoch;
+                ui.pos = pos;
+            }
+        }
+        let sleep = vq.front().map(|f| ((f.t - now) / speed).clamp(0.001, 0.010)).unwrap_or(0.005);
+        thread::sleep(Duration::from_secs_f64(sleep));
+    }
+}
+
+fn publish(ctx: &DecodeCtx, epoch: u64, pos: f64, frame: DecodedFrame) {
+    let mut ui = ctx.ui.lock().unwrap();
+    ui.frame = Some((epoch, frame)); // newest wins
+    ui.pos_gen = epoch;
+    ui.pos = pos;
+}
+
+enum SeekResult {
+    Landed(QueuedFrame),
+    Superseded,
+    Failed,
+}
+
+fn seek_exact(d: &mut Decoder, ctx: &DecodeCtx, t: f64, epoch: u64, vq: &mut VecDeque<QueuedFrame>) -> SeekResult {
+    let ts = (t.max(0.0) * AV_TIME_BASE).round() as i64;
+    if let Err(e) = d.ictx.seek(ts, ..ts) {
+        warn!("decode: demuxer seek({t:.3}) failed: {e}");
+    }
+    d.vdec.flush();
+    if let Some(a) = d.audio.as_mut() { a.decoder.flush(); }
+    d.eof = false;
+
+    // First frame at/after t (half-frame tolerance for pts rounding).
+    let threshold = t - 0.5 / ctx.fps;
+    loop {
+        if ctx.latest_gen.load(Ordering::SeqCst) != epoch {
+            return SeekResult::Superseded;
+        }
+        if d.eof {
+            break;
+        }
+        if let Err(e) = read_and_decode(d, ctx, vq, Some(t)) {
+            warn!("decode: read error during seek: {e:#}");
+            break;
+        }
+        while vq.front().is_some_and(|f| f.t < threshold) {
+            vq.pop_front();
+        }
+        if let Some(f) = vq.pop_front() {
+            return SeekResult::Landed(f);
+        }
+    }
+    // Seek at/past the end: show the last frame decoded.
+    match d.last.as_ref() {
+        Some(l) if d.eof => SeekResult::Landed(QueuedFrame {
+            t: l.t,
+            frame: DecodedFrame { bgra: l.frame.bgra.clone(), w: l.frame.w, h: l.frame.h },
+        }),
+        _ => SeekResult::Failed,
+    }
+}
+
+/// Reads one packet and decodes it. Video frames go to `vq` (converted to
+/// BGRA; when `skip_before` is set, frames before it are only kept as
+/// `d.last` and not converted), audio goes through the filter graph into
+/// the cpal queue (audio before `skip_before` is dropped).
+fn read_and_decode(d: &mut Decoder, ctx: &DecodeCtx, vq: &mut VecDeque<QueuedFrame>, skip_before: Option<f64>)
+    -> anyhow::Result<()>
+{
+    let mut packet = ff::Packet::empty();
+    let at_eof = match packet.read(&mut d.ictx) {
+        Ok(()) => false,
+        Err(ff::Error::Eof) => true,
+        Err(e) => return Err(e.into()),
+    };
+    if at_eof {
+        debug!("decode: demuxer EOF; draining decoders");
+        d.eof = true;
+        let _ = d.vdec.send_eof();
+        drain_video(d, ctx, vq, skip_before)?;
+        if let Some(a) = d.audio.as_mut() {
+            let _ = a.decoder.send_eof();
+        }
+        drain_audio(d, ctx, skip_before)?;
+        return Ok(());
+    }
+    let idx = packet.stream();
+    if idx == d.v_index {
+        if let Err(e) = d.vdec.send_packet(&packet) {
+            trace!("decode: video send_packet: {e}; draining then retrying");
+            drain_video(d, ctx, vq, skip_before)?;
+            let _ = d.vdec.send_packet(&packet);
+        }
+        drain_video(d, ctx, vq, skip_before)?;
+    } else if d.audio.as_ref().is_some_and(|a| a.index == idx) {
+        let a = d.audio.as_mut().unwrap();
+        if let Err(e) = a.decoder.send_packet(&packet) {
+            trace!("decode: audio send_packet: {e}");
+        }
+        drain_audio(d, ctx, skip_before)?;
+    }
+    Ok(())
+}
+
+fn drain_video(d: &mut Decoder, ctx: &DecodeCtx, vq: &mut VecDeque<QueuedFrame>, skip_before: Option<f64>)
+    -> anyhow::Result<()>
+{
+    let mut f = frame::Video::empty();
+    while d.vdec.receive_frame(&mut f).is_ok() {
+        let Some(ts) = f.timestamp().or(f.pts()) else { continue };
+        let t = secs(ts, d.v_tb);
+        // During a seek, skip the costly BGRA conversion for frames that will be
+        // dropped anyway — except keep converting near the end so a seek past
+        // the last frame still has something to show.
+        if let Some(sb) = skip_before {
+            if t < sb - 0.5 / ctx.fps && !(d.eof) {
+                trace!("decode: skip frame t={t:.3} < {sb:.3}");
+                continue;
+            }
+        }
+        let frame = to_bgra(d, &f)?;
+        d.last = Some(QueuedFrame { t, frame: DecodedFrame { bgra: frame.bgra.clone(), w: frame.w, h: frame.h } });
+        vq.push_back(QueuedFrame { t, frame });
+    }
+    Ok(())
+}
+
+fn to_bgra(d: &mut Decoder, f: &frame::Video) -> anyhow::Result<DecodedFrame> {
+    let (fmt, w, h) = (f.format(), f.width(), f.height());
+    let stale = !matches!(&d.scaler, Some((_, sf, sw, sh)) if *sf == fmt && *sw == w && *sh == h);
+    if stale {
+        debug!("decode: (re)building scaler {fmt:?} {w}x{h} -> BGRA");
+        let s = scaling::Context::get(fmt, w, h, format::Pixel::BGRA, w, h, scaling::Flags::BILINEAR)?;
+        d.scaler = Some((s, fmt, w, h));
+    }
+    let mut out = frame::Video::empty();
+    d.scaler.as_mut().unwrap().0.run(f, &mut out)?;
+    let stride = out.stride(0);
+    let data = out.data(0);
+    let row = w as usize * 4;
+    let mut bgra = Vec::with_capacity(row * h as usize);
+    for y in 0..h as usize {
+        bgra.extend_from_slice(&data[y * stride..y * stride + row]);
+    }
+    Ok(DecodedFrame { bgra, w, h })
+}
+
+fn drain_audio(d: &mut Decoder, ctx: &DecodeCtx, skip_before: Option<f64>) -> anyhow::Result<()> {
+    let Some(a) = d.audio.as_mut() else { return Ok(()) };
+    let mut f = frame::Audio::empty();
+    let mut out = frame::Audio::empty();
+    while a.decoder.receive_frame(&mut f).is_ok() {
+        let ts = f.timestamp().or(f.pts());
+        if let (Some(sb), Some(ts)) = (skip_before, ts) {
+            let start = secs(ts, a.tb);
+            let end = start + f.samples() as f64 / a.decoder.rate().max(1) as f64;
+            if end <= sb {
+                trace!("decode: drop audio frame {start:.3}..{end:.3} < {sb:.3}");
+                continue;
+            }
+        }
+        f.set_pts(ts);
+        if let Err(e) = a.graph.get("in").unwrap().source().add(&f) {
+            warn!("audio graph push failed: {e}");
+            continue;
+        }
+        while a.graph.get("out").unwrap().sink().frame(&mut out).is_ok() {
+            let n = out.samples() * 2;
+            let bytes = &out.data(0)[..n * 4];
+            let mut q = ctx.audio.lock().unwrap();
+            q.queue.extend(bytes.chunks_exact(4).map(|b| f32::from_ne_bytes([b[0], b[1], b[2], b[3]])));
+        }
+    }
+    Ok(())
 }

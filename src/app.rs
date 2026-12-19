@@ -69,11 +69,7 @@ enum CutResult { Done(String), Err(String) }
 /// once it lands this becomes `(f.bgra, f.w, f.h)`. Until then the
 /// GStreamer player still hands out packed RGB24.
 fn frame_to_bgra(f: DecodedFrame) -> (Vec<u8>, u32, u32) {
-    let mut out = Vec::with_capacity(f.w as usize * f.h as usize * 4);
-    for p in f.rgb.chunks_exact(3) {
-        out.extend_from_slice(&[p[2], p[1], p[0], 0xff]);
-    }
-    (out, f.w, f.h)
+    (f.bgra, f.w, f.h)
 }
 
 /// Wraps a BGRA buffer as a GPUI image (GPUI's `RenderImage` stores BGRA
