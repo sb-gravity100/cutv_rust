@@ -82,7 +82,7 @@ const PROXY_GOP: u32 = 8;
 /// previous session — including a crashed one, since nothing but a clean
 /// app exit deletes them, see `cleanup_all_proxies`) it's reused as-is and
 /// no transcode runs at all.
-pub fn spawn_proxy(path: String, ctx: egui::Context) -> Arc<Mutex<Option<PathBuf>>> {
+pub fn spawn_proxy(path: String, waker: crate::util::Waker) -> Arc<Mutex<Option<PathBuf>>> {
     let result: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
     let result2 = result.clone();
 
@@ -99,7 +99,7 @@ pub fn spawn_proxy(path: String, ctx: egui::Context) -> Arc<Mutex<Option<PathBuf
         if out_path.is_file() {
             debug!("scrub proxy: reusing cached proxy for {path} -> {out_path:?}");
             *result2.lock().unwrap() = Some(out_path);
-            ctx.request_repaint();
+            (waker)();
             return;
         }
 
@@ -120,7 +120,7 @@ pub fn spawn_proxy(path: String, ctx: egui::Context) -> Arc<Mutex<Option<PathBuf
         if ok && std::fs::rename(&tmp_path, &out_path).is_ok() {
             debug!("scrub proxy: ready in {:?}", t0.elapsed());
             *result2.lock().unwrap() = Some(out_path);
-            ctx.request_repaint();
+            (waker)();
         } else {
             warn!("scrub proxy: transcode failed (both nvenc and libx264) — staying on the original file, seeks will stay slow");
             let _ = std::fs::remove_file(&tmp_path);

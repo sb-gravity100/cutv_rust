@@ -15,3 +15,8 @@ pub fn fmt_tc(s: f64) -> String {
 pub fn fmt_speed(s: f64) -> String {
     if s.fract() == 0.0 { format!("{}", s as i64) } else { format!("{s}") }
 }
+
+/// Callback a background thread (proxy, thumbnails, GIF/cut export,
+/// updater) calls when it has new state for the UI, so the UI can redraw.
+/// Replaces the old `egui::Context::request_repaint` dependency (Phase 15a).
+pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;

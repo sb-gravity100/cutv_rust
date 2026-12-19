@@ -12,7 +12,7 @@ use log::{debug, warn};
 
 pub struct ThumbData {
     pub t:   f64,
-    pub rgb: Vec<u8>,
+    pub bgra: Vec<u8>,
     pub w:   u32,
     pub h:   u32,
 }
@@ -27,7 +27,7 @@ const TH: u32 = 44;
 const AV_TIME_BASE: i64 = 1_000_000;
 
 pub fn spawn_thumbs(
-    path: String, duration: f64, ctx: egui::Context,
+    path: String, duration: f64, waker: crate::util::Waker,
 ) -> Arc<Mutex<Vec<ThumbData>>> {
     let pending: Arc<Mutex<Vec<ThumbData>>> = Arc::new(Mutex::new(Vec::new()));
     let p2 = pending.clone();
@@ -55,7 +55,7 @@ pub fn spawn_thumbs(
         };
         let mut scaler = match scaling::Context::get(
             decoder.format(), decoder.width(), decoder.height(),
-            format::Pixel::RGB24, TW, TH, scaling::Flags::BILINEAR,
+            format::Pixel::BGRA, TW, TH, scaling::Flags::BILINEAR,
         ) {
             Ok(s) => s,
             Err(e) => { warn!("thumbs: scaler init failed: {e}"); return; }
@@ -64,9 +64,9 @@ pub fn spawn_thumbs(
         for i in 0..N {
             let t = duration * (i as f64 + 0.5) / N as f64;
             match grab_frame_at(&mut ictx, v_index, ist_time_base, &mut decoder, &mut scaler, t) {
-                Some(rgb) => {
-                    p2.lock().unwrap().push(ThumbData { t, rgb, w: TW, h: TH });
-                    ctx.request_repaint();
+                Some(bgra) => {
+                    p2.lock().unwrap().push(ThumbData { t, bgra, w: TW, h: TH });
+                    (waker)();
                     debug!("thumb {}/{N}  t={t:.1}s", i + 1);
                 }
                 None => debug!("thumb {}/{N}  t={t:.1}s  -> no frame decoded, skipped", i + 1),
@@ -79,7 +79,7 @@ pub fn spawn_thumbs(
 }
 
 /// Seeks to `t`, decodes forward from the preceding keyframe, and returns
-/// the first frame at or past `t` scaled to `TW`x`TH` RGB24 — same
+/// the first frame at or past `t` scaled to `TW`x`TH` BGRA — same
 /// approximate accuracy `-ss` (before `-i`, decoded rather than
 /// keyframe-snapped) gave the old CLI path. `MAX_FRAMES` bounds how far
 /// forward a pathological seek (e.g. a very sparse-keyframe source) is
@@ -117,16 +117,16 @@ fn grab_frame_at(
                     warn!("thumbs: scale failed at t={t:.3}: {e}");
                     return None;
                 }
-                // scaler output is RGB24 packed (stride may still exceed
-                // width*3 for alignment) — copy row-by-row like player.rs's
+                // scaler output is BGRA packed (stride may still exceed
+                // width*4 for alignment) — copy row-by-row like player.rs's
                 // sample_to_frame does for the same reason.
                 let (w, h) = (rgb.width() as usize, rgb.height() as usize);
                 let stride = rgb.stride(0);
                 let data = rgb.data(0);
-                let mut out = Vec::with_capacity(w * h * 3);
+                let mut out = Vec::with_capacity(w * h * 4);
                 for row in 0..h {
                     let start = row * stride;
-                    out.extend_from_slice(&data[start..start + w * 3]);
+                    out.extend_from_slice(&data[start..start + w * 4]);
                 }
                 return Some(out);
             }

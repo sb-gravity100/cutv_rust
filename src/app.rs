@@ -54,6 +54,7 @@ enum CutResult { Done(String), Err(String) }
 
 pub struct CutvApp {
     ctx:      egui::Context,
+    waker:    crate::util::Waker,
     path:     String,       // original source — used for playback (Player) and do_cut()
     duration: f64,
     fps:      f64,
@@ -131,15 +132,18 @@ impl CutvApp {
         ctx: egui::Context,
     ) -> Self {
         debug!("src {src_w}x{src_h}  fps={fps:.3}  dur={duration:.3}s");
+        let w_ctx = ctx.clone();
+        let waker: crate::util::Waker = Arc::new(move || w_ctx.request_repaint());
 
-        let pending_thumbs = spawn_thumbs(path.clone(), duration, ctx.clone());
+        let pending_thumbs = spawn_thumbs(path.clone(), duration, waker.clone());
         let mut player = Player::new(&path, duration, fps);
         player.set_keep_pitch(true);
-        let pending_proxy = spawn_proxy(path.clone(), ctx.clone());
-        let update = updater::spawn_check(ctx.clone());
+        let pending_proxy = spawn_proxy(path.clone(), waker.clone());
+        let update = updater::spawn_check(waker.clone());
 
         CutvApp {
             ctx,
+            waker,
             path,
             duration,
             fps,
@@ -300,11 +304,11 @@ impl CutvApp {
 
         self.proxy_active = None;
 
-        self.pending_thumbs = spawn_thumbs(path.clone(), info.duration, self.ctx.clone());
+        self.pending_thumbs = spawn_thumbs(path.clone(), info.duration, self.waker.clone());
         self.player = Player::new(&path, info.duration, info.fps);
         self.player.set_mute(self.muted);
         self.player.set_keep_pitch(true);
-        self.pending_proxy = spawn_proxy(path.clone(), self.ctx.clone());
+        self.pending_proxy = spawn_proxy(path.clone(), self.waker.clone());
 
         let filename = Path::new(&path).file_name().unwrap_or_default().to_string_lossy().to_string();
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("CUTV v{}  —  {filename}", updater::VERSION)));
@@ -385,7 +389,7 @@ impl CutvApp {
             self.path.clone(), self.in_t, self.out_t,
             self.src_w, self.src_h, self.crop_rect, self.speed,
             out_path, self.cut_progress_shared.clone(),
-            self.gif_result.clone(), self.ctx.clone(),
+            self.gif_result.clone(), self.waker.clone(),
         );
     }
 
@@ -430,7 +434,7 @@ impl CutvApp {
         let export_opts = self.export_opts;
         let cut_result = self.cut_result.clone();
         let cut_progress = self.cut_progress_shared.clone();
-        let ctx        = self.ctx.clone();
+        let waker      = self.waker.clone();
         *cut_progress.lock().unwrap() = 0.0;
         self.exporting = true;
 
@@ -440,13 +444,13 @@ impl CutvApp {
                  speed={speed} keep_pitch={keep_pitch} opts={export_opts:?} -> {out_path}"
             );
 
-            let progress_ctx = ctx.clone();
+            let progress_waker = waker.clone();
             let progress_shared = cut_progress.clone();
             let result = crate::export::cut_video(
                 &path, &out_path, in_t, out_t, crop_rect, speed, keep_pitch, export_opts,
                 move |frac| {
                     *progress_shared.lock().unwrap() = frac;
-                    progress_ctx.request_repaint();
+                    (progress_waker)();
                 },
             );
 
@@ -464,7 +468,7 @@ impl CutvApp {
                 }
             };
             *cut_result.lock().unwrap() = Some(result);
-            ctx.request_repaint();
+            (waker)();
         });
     }
 
@@ -505,7 +509,7 @@ impl CutvApp {
         let export_opts = self.export_opts;
         let cut_result = self.cut_result.clone();
         let cut_progress = self.cut_progress_shared.clone();
-        let ctx        = self.ctx.clone();
+        let waker      = self.waker.clone();
         *cut_progress.lock().unwrap() = 0.0;
 
         thread::spawn(move || {
@@ -514,13 +518,13 @@ impl CutvApp {
                  speed={speed} keep_pitch={keep_pitch} opts={export_opts:?} -> {out_path}"
             );
 
-            let progress_ctx = ctx.clone();
+            let progress_waker = waker.clone();
             let progress_shared = cut_progress.clone();
             let result = crate::export::cut_audio(
                 &path, &out_path, in_t, out_t, speed, keep_pitch, export_opts,
                 move |frac| {
                     *progress_shared.lock().unwrap() = frac;
-                    progress_ctx.request_repaint();
+                    (progress_waker)();
                 },
             );
 
@@ -538,7 +542,7 @@ impl CutvApp {
                 }
             };
             *cut_result.lock().unwrap() = Some(result);
-            ctx.request_repaint();
+            (waker)();
         });
 
     }
@@ -626,7 +630,8 @@ impl eframe::App for CutvApp {
         {
             let mut pending = self.pending_thumbs.lock().unwrap();
             for td in pending.drain(..) {
-                let img = egui::ColorImage::from_rgb([td.w as usize, td.h as usize], &td.rgb);
+                let rgba: Vec<u8> = td.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+                let img = egui::ColorImage::from_rgba_unmultiplied([td.w as usize, td.h as usize], &rgba);
                 let tex = ctx.load_texture(
                     format!("th{}", td.t as u32), img, egui::TextureOptions::LINEAR,
                 );

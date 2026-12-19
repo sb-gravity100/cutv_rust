@@ -44,7 +44,7 @@ struct GifProgress {
     done: usize,
     total: usize,
     shared: Arc<Mutex<f32>>,
-    ctx: egui::Context,
+    waker: crate::util::Waker,
 }
 
 impl ProgressReporter for GifProgress {
@@ -52,7 +52,7 @@ impl ProgressReporter for GifProgress {
         self.done += 1;
         let frac = (self.done as f32 / self.total.max(1) as f32).clamp(0.0, 1.0);
         *self.shared.lock().unwrap() = frac;
-        self.ctx.request_repaint();
+        (self.waker)();
         true
     }
 }
@@ -69,7 +69,7 @@ pub fn spawn_gif_export(
     out_path: String,
     progress: Arc<Mutex<f32>>,
     result: Arc<Mutex<Option<GifOutcome>>>,
-    ctx: egui::Context,
+    waker: crate::util::Waker,
 ) {
     thread::spawn(move || {
         // The crop rect's own size *is* the pre-scale frame size — no need
@@ -119,7 +119,7 @@ pub fn spawn_gif_export(
             Err(e) => {
                 warn!("gifski init error: {e}");
                 *result.lock().unwrap() = Some(GifOutcome::Err(e.to_string()));
-                ctx.request_repaint();
+                (waker)();
                 return;
             }
         };
@@ -138,7 +138,7 @@ pub fn spawn_gif_export(
             done: 0,
             total: total_frames,
             shared: progress.clone(),
-            ctx: ctx.clone(),
+            waker: waker.clone(),
         };
         let write_result = match std::fs::File::create(&out_path) {
             Ok(file) => writer.write(file, &mut reporter),
@@ -164,7 +164,7 @@ pub fn spawn_gif_export(
             }
         };
         *result.lock().unwrap() = Some(outcome);
-        ctx.request_repaint();
+        (waker)();
     });
 }
 

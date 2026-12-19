@@ -39,7 +39,7 @@ pub struct ReadyUpdate {
 pub type PendingUpdate = Arc<Mutex<Option<ReadyUpdate>>>;
 
 /// Starts the background check; the slot fills only if a verified update is ready.
-pub fn spawn_check(ctx: egui::Context) -> PendingUpdate {
+pub fn spawn_check(waker: crate::util::Waker) -> PendingUpdate {
     let slot: PendingUpdate = Arc::new(Mutex::new(None));
     if std::env::var_os("CUTV_NO_UPDATE").is_some() {
         info!("updater: disabled via CUTV_NO_UPDATE");
@@ -50,7 +50,7 @@ pub fn spawn_check(ctx: egui::Context) -> PendingUpdate {
         Ok(Some(ready)) => {
             info!("updater: v{} ready at {}", ready.version, ready.installer.display());
             *out.lock().unwrap() = Some(ready);
-            ctx.request_repaint();
+            (waker)();
         }
         Ok(None) => {}
         Err(e) => warn!("updater: check failed: {e:#}"),
