@@ -129,6 +129,10 @@ SB's decision: move the UI from `eframe`/`egui` to Zed's **GPUI** (`gpui` crate 
 - **Removed:** `gstreamer*` crates, `eframe`/`egui`, `rodio` (replaced by `cpal`), the vcpkg GStreamer overlay, the `GST_PLUGIN_PATH` env requirement. `src/bin/mpv_spike.rs` stays.
 - **Risk:** Approach 3 failed on A/V sync, pacing, and seek freezes. If the decoder regresses the same way, fall back to keeping GStreamer behind the same `Player` API. The UI port is independent of that choice.
 
+## UI layout v2: side panel (Phase 16, target v0.3.0)
+
+The single-column egui-era layout with popups is replaced by a two-column GPUI layout: video + timeline + transport on the left, a fixed right panel with Trim / Speed / Crop / Export sections and the CUT/GIF buttons. Every setting is visible without opening a popup. Settings persist in `%APPDATA%\cutv\settings.json` (new `settings.rs`). See PHASES.md Phase 16 for the QoL list.
+
 ## Features to add (all approved, in priority order)
 
 1. ~~**Cut progress bar**~~ — done, see `PHASES.md` Phase 2.
