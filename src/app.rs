@@ -595,7 +595,11 @@ impl eframe::App for CutvApp {
         // ── Poll player state ─────────────────────────────────────────────────
         if let Some(f) = self.player.poll() {
             let t0 = std::time::Instant::now();
-            let img = egui::ColorImage::from_rgb([f.w as usize, f.h as usize], &f.rgb);
+            // Player now yields BGRA (for GPUI); swizzle for egui until the UI port lands.
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [f.w as usize, f.h as usize],
+                &f.bgra.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect::<Vec<u8>>(),
+            );
             let t1 = std::time::Instant::now();
             match &mut self.video_tex {
                 Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
