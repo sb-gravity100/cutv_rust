@@ -117,6 +117,7 @@ pub struct CutvApp {
     cut_progress_shared: Arc<Mutex<f32>>, // written by do_cut()/do_gif()'s worker thread as export progresses
     cut_result:   Arc<Mutex<Option<CutResult>>>,
     gif_result:   Arc<Mutex<Option<GifOutcome>>>,
+    exporting:    bool, // true while a do_cut/do_gif worker runs; blocks a second concurrent export
     update:       PendingUpdate, // filled by updater::spawn_check once a verified installer is downloaded
 }
 
@@ -173,6 +174,7 @@ impl CutvApp {
             cut_progress_shared: Arc::new(Mutex::new(0.0)),
             cut_result: Arc::new(Mutex::new(None)),
             gif_result: Arc::new(Mutex::new(None)),
+            exporting: false,
             update,
         }
     }
@@ -355,6 +357,11 @@ impl CutvApp {
     }
 
     fn do_gif(&mut self) {
+        if self.exporting {
+            debug!("export ignored: another export is still running");
+            self.status = "An export is already running".into();
+            return;
+        }
         if self.out_t - self.in_t < 0.1 {
             self.status = "IN/OUT too close (< 0.1 s)".into();
             return;
@@ -372,6 +379,7 @@ impl CutvApp {
         self.status = format!("Exporting GIF → {}", Path::new(&out_path).file_name()
             .unwrap_or_default().to_string_lossy());
         *self.cut_progress_shared.lock().unwrap() = 0.0;
+        self.exporting = true;
 
         gif::spawn_gif_export(
             self.path.clone(), self.in_t, self.out_t,
@@ -382,6 +390,11 @@ impl CutvApp {
     }
 
     fn do_cut(&mut self) {
+        if self.exporting {
+            debug!("export ignored: another export is still running");
+            self.status = "An export is already running".into();
+            return;
+        }
         if self.out_t - self.in_t < 0.1 {
             self.status = "IN/OUT too close (< 0.1 s)".into();
             return;
@@ -419,6 +432,7 @@ impl CutvApp {
         let cut_progress = self.cut_progress_shared.clone();
         let ctx        = self.ctx.clone();
         *cut_progress.lock().unwrap() = 0.0;
+        self.exporting = true;
 
         thread::spawn(move || {
             debug!(
@@ -551,20 +565,22 @@ impl eframe::App for CutvApp {
             if let Some(r) = g.take() {
                 self.status = match r {
                     CutResult::Done(n)   => format!("Saved: {n}"),
-                    CutResult::Err(msg)  => format!("Error: {}", &msg[..msg.len().min(80)]),
+                    CutResult::Err(msg)  => format!("Error: {}", msg.chars().take(80).collect::<String>()),
                 };
                 self.cut_progress = 0.0;
                 *self.cut_progress_shared.lock().unwrap() = 0.0;
+                self.exporting = false;
             }
         }
         if let Ok(mut g) = self.gif_result.lock() {
             if let Some(r) = g.take() {
                 self.status = match r {
                     GifOutcome::Done(n)  => format!("Saved: {n}"),
-                    GifOutcome::Err(msg) => format!("Error: {}", &msg[..msg.len().min(80)]),
+                    GifOutcome::Err(msg) => format!("Error: {}", msg.chars().take(80).collect::<String>()),
                 };
                 self.cut_progress = 0.0;
                 *self.cut_progress_shared.lock().unwrap() = 0.0;
+                self.exporting = false;
             }
         }
 
@@ -585,6 +601,15 @@ impl eframe::App for CutvApp {
                 i.key_pressed(egui::Key::Enter),
                 i.key_pressed(egui::Key::G),
             ));
+        // A focused text field (e.g. the Export window's bitrate box) owns
+        // the keyboard — don't also treat its keystrokes as shortcuts.
+        let typing = ctx.wants_keyboard_input();
+        let (kspace, kleft, kright, kcomma_down, kperiod_down, ki, ko, km, kenter, kg) = if typing {
+            trace!("shortcuts suppressed: text input focused");
+            (false, false, false, false, false, false, false, false, false, false)
+        } else {
+            (kspace, kleft, kright, kcomma_down, kperiod_down, ki, ko, km, kenter, kg)
+        };
         if kspace  { self.toggle_play(); }
         if kleft   { let t = self.cur_t - 5.0; self.seek(t); }
         if kright  { let t = self.cur_t + 5.0; self.seek(t); }
