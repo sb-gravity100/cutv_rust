@@ -36,6 +36,9 @@ pub struct Player {
     pub position: f64,
     pub paused: bool,
     fps: f64,
+    // Current playback rate (set_speed). Every seek must carry it: a plain
+    // seek_simple resets the pipeline rate to 1.0.
+    rate: f64,
 
     // True from the moment seek() is called until the next frame actually
     // arrives via poll(). seek() (SeekFlags::ACCURATE) always decodes
@@ -137,7 +140,7 @@ impl Player {
         debug!("player ready (playbin)");
         Player {
             pipeline, appsink, duration, position: 0.0, paused: true,
-            fps: fps.max(1.0), seeking: false, seek_issued_at: None,
+            fps: fps.max(1.0), rate: 1.0, seeking: false, seek_issued_at: None,
         }
     }
 
@@ -168,11 +171,15 @@ impl Player {
     pub fn seek(&mut self, t: f64) {
         let t = t.clamp(0.0, self.duration);
         let pos = gst::ClockTime::from_nseconds((t * 1_000_000_000.0) as u64);
-        debug!("seek({t:.3}) -> {pos}");
+        debug!("seek({t:.3}) -> {pos} rate={}", self.rate);
         let t0 = std::time::Instant::now();
-        if let Err(e) = self.pipeline.seek_simple(
+        if let Err(e) = self.pipeline.seek(
+            self.rate,
             gst::SeekFlags::FLUSH | gst::SeekFlags::ACCURATE,
+            gst::SeekType::Set,
             pos,
+            gst::SeekType::End,
+            gst::ClockTime::ZERO,
         ) {
             warn!("seek({t:.3}) failed: {e}");
         } else {
@@ -228,6 +235,7 @@ impl Player {
             warn!("set_speed({rate}) failed: {e}");
             return;
         }
+        self.rate = rate;
         self.seeking = true;
         self.seek_issued_at = Some(std::time::Instant::now());
     }
