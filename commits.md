@@ -1,3 +1,12 @@
+### `6d127a6` · 2026-12-20 · docs: plan GPUI + ffmpeg-next migration (Phase 15)
+- `PLAN.md`
+- `PHASES.md`
+
+### `ca4f1b5` · 2026-12-20 · wip(export): unwired audio-only cut scaffold
+- `src/app.rs`
+- `src/crop.rs`
+- `src/export.rs`
+
 ### `b097982` · 2026-12-20 · fix(export): offset IN/OUT by the container start time
 - `src/probe.rs`
 - `src/export.rs`
