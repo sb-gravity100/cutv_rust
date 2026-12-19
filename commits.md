@@ -1,3 +1,7 @@
+### `b0d688a` · 2026-12-20 · docs: plan side-panel layout and QoL features (Phase 16)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `9ead0dc` · 2026-12-20 · merge: ffmpeg-next player (Phase 15b) into GPUI UI
 - `Cargo.toml`
 - `Cargo.lock`
