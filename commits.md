@@ -1,3 +1,12 @@
+### `b237533` · 2026-12-20 · fix(app): UTF-8-safe error truncation, no shortcuts while typing, single export at a time
+- `src/app.rs`
+
+### `59cb4b4` · 2026-12-20 · fix(player): keep playback rate across seeks
+- `src/player.rs`
+
+### `d93e304` · 2026-12-20 · docs: plan code-review bug fixes (Phase 14)
+- `PHASES.md`
+
 ### `4ad925a` · 2026-10-13 · chore: release v0.1.6
 - `Cargo.toml`
 - `Cargo.lock`
