@@ -1,3 +1,29 @@
+### `9451741` · 2026-12-21 · docs: fix stale GStreamer/egui wording in src comments
+- `src/export.rs`
+- `src/player.rs`
+- `src/probe.rs`
+
+### `8a8f2bc` · 2026-12-21 · docs: tick 15e, note 15d partial status in PHASES.md
+- `PHASES.md`
+
+### `95803cb` · 2026-12-21 · docs: relabel GStreamer/egui sections in PLAN.md as history, add Approach 5 pointer
+- `PLAN.md`
+
+### `bdd6e1a` · 2026-12-21 · docs: sync FILE_INDEX.md with GPUI + ffmpeg-next, mark vcpkg-overlay unused
+- `FILE_INDEX.md`
+
+### `78daf5e` · 2026-12-21 · docs: update installer/cutv.iss runtime note for FFmpeg
+- `installer/cutv.iss`
+
+### `4354d92` · 2026-12-21 · docs: rewrite .cargo/config.toml comments for FFmpeg
+- `.cargo/config.toml`
+
+### `8a299b4` · 2026-12-21 · docs: update README.md for GPUI + FFmpeg stack
+- `README.md`
+
+### `8d4d2dd` · 2026-12-21 · docs: update CLAUDE.md for GPUI + ffmpeg-next architecture
+- `CLAUDE.md`
+
 ### `2451398` · 2026-12-20 · docs: Phase 17 perf findings, GIF settings and size estimates
 - `FILE_INDEX.md`
 - `PHASES.md`
