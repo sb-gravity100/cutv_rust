@@ -70,6 +70,23 @@ fn video_cache_key(path: &str) -> Option<String> {
 /// frames to single digits).
 const PROXY_GOP: u32 = 8;
 
+/// The proxy is preview-only (export always reads the source), so it is
+/// scaled down to fit this box (Phase 17a): decode + BGRA conversion cost
+/// scales with pixel count, and a 2340x1080 proxy measured ~60 frames/s
+/// decode+convert throughput, which capped 2x+ playback and scrub rate.
+pub const PROXY_MAX_W: u32 = 1280;
+pub const PROXY_MAX_H: u32 = 720;
+/// Bumped whenever the proxy's format changes, so stale cached proxies
+/// (e.g. pre-17a full-resolution ones) are not reused.
+const PROXY_FORMAT_VERSION: u32 = 2;
+
+/// Output size: fit inside PROXY_MAX_W x PROXY_MAX_H, never upscale, even dims.
+fn proxy_dims(w: u32, h: u32) -> (u32, u32) {
+    let s = (PROXY_MAX_W as f64 / w as f64).min(PROXY_MAX_H as f64 / h as f64).min(1.0);
+    let ev = |v: f64| ((v.round() as u32) & !1).max(2);
+    (ev(w as f64 * s), ev(h as f64 * s))
+}
+
 /// Kicks off a background transcode of `path` into a short-GOP proxy file
 /// and returns a handle that resolves to its path once ready. The caller
 /// (app.rs) keeps using the original file until then, then swaps `Player`
@@ -94,7 +111,7 @@ pub fn spawn_proxy(path: String, waker: crate::util::Waker) -> Arc<Mutex<Option<
             format!("nohash_{}_{}", std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))
         });
-        let out_path = std::env::temp_dir().join(format!("cutv_proxy_{key}.mp4"));
+        let out_path = std::env::temp_dir().join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{key}.mp4"));
 
         if out_path.is_file() {
             debug!("scrub proxy: reusing cached proxy for {path} -> {out_path:?}");
@@ -161,6 +178,7 @@ pub fn cleanup_all_proxies() {
 
 struct VStream {
     decoder: ff::decoder::Video,
+    scaler: ff::software::scaling::Context,
     encoder: ff::encoder::Video,
     ost_index: usize,
     ost_time_base: Rational,
@@ -174,7 +192,7 @@ struct AStream {
     ost_time_base: Rational,
 }
 
-/// Short-GOP passthrough-resolution transcode of the whole file — no crop,
+/// Short-GOP, downscaled (`proxy_dims`) transcode of the whole file — no crop,
 /// speed, or trim (unlike `export.rs`'s `cut_video`, which needs all
 /// three). `try_nvenc=false` forces the CPU `libx264` path regardless of
 /// NVENC availability, so `spawn_proxy` can try both in sequence.
@@ -254,9 +272,15 @@ fn new_vstream(
     stream: &format::stream::Stream, octx: &mut format::context::Output,
     try_nvenc: bool, global_header: bool,
 ) -> Result<VStream> {
-    let decoder = codec::context::Context::from_parameters(stream.parameters())?
-        .decoder()
-        .video()?;
+    let mut dctx = codec::context::Context::from_parameters(stream.parameters())?;
+    dctx.set_threading(codec::threading::Config { kind: codec::threading::Type::Frame, count: 0 });
+    let decoder = dctx.decoder().video()?;
+    let (ow, oh) = proxy_dims(decoder.width(), decoder.height());
+    debug!("scrub proxy: {}x{} -> {ow}x{oh}", decoder.width(), decoder.height());
+    let scaler = ff::software::scaling::Context::get(
+        decoder.format(), decoder.width(), decoder.height(),
+        format::Pixel::YUV420P, ow, oh, ff::software::scaling::Flags::BILINEAR,
+    )?;
 
     let (name, mut opts): (&str, Dictionary) = if try_nvenc {
         let mut d = Dictionary::new();
@@ -284,9 +308,9 @@ fn new_vstream(
     let mut enc_ctx = codec::context::Context::new_with_codec(enc_codec)
         .encoder()
         .video()?;
-    enc_ctx.set_width(decoder.width());
-    enc_ctx.set_height(decoder.height());
-    enc_ctx.set_format(decoder.format());
+    enc_ctx.set_width(ow);
+    enc_ctx.set_height(oh);
+    enc_ctx.set_format(format::Pixel::YUV420P);
     enc_ctx.set_aspect_ratio(decoder.aspect_ratio());
     enc_ctx.set_time_base(stream.time_base());
     enc_ctx.set_gop(PROXY_GOP);
@@ -299,7 +323,7 @@ fn new_vstream(
     ost.set_time_base(stream.time_base());
 
     Ok(VStream {
-        decoder, encoder,
+        decoder, scaler, encoder,
         ost_index: ost.index(),
         ost_time_base: stream.time_base(), // corrected after write_header()
     })
@@ -385,8 +409,11 @@ fn build_audio_graph(decoder: &ff::decoder::Audio, tb: Rational, spec: &str) -> 
 
 fn drain_video(v: &mut VStream, octx: &mut format::context::Output) -> Result<()> {
     let mut frame = frame::Video::empty();
+    let mut scaled = frame::Video::empty();
     while v.decoder.receive_frame(&mut frame).is_ok() {
-        v.encoder.send_frame(&frame)?;
+        v.scaler.run(&frame, &mut scaled)?;
+        scaled.set_pts(frame.timestamp().or(frame.pts()));
+        v.encoder.send_frame(&scaled)?;
         drain_video_packets(&mut v.encoder, v.ost_index, v.ost_time_base, octx)?;
     }
     Ok(())
