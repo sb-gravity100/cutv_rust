@@ -1,3 +1,31 @@
+### `2451398` · 2026-12-20 · docs: Phase 17 perf findings, GIF settings and size estimates
+- `FILE_INDEX.md`
+- `PHASES.md`
+- `PLAN.md`
+
+### `9aa1b5e` · 2026-12-20 · test: gif_calib example for GIF size estimate calibration
+- `examples/gif_calib.rs`
+
+### `10f8c70` · 2026-12-20 · feat: GIF settings panel section with live CUT/GIF size estimates
+- `src/app.rs`
+- `src/probe.rs`
+
+### `882e737` · 2026-12-20 · feat: GifOpts (width/fps/quality/fast/loop) persisted and used by GIF export
+- `src/gif.rs`
+- `src/settings.rs`
+
+### `f5763f8` · 2026-12-20 · docs: plan live CUT/GIF size estimates (Phase 17d)
+- `PHASES.md`
+
+### `1a78f2f` · 2026-12-20 · perf: threaded decode, preview-size BGRA, late-frame skipping in player
+- `src/player.rs`
+
+### `c6483b8` · 2026-12-20 · perf: scale scrub proxy to fit 1280x720, bump proxy cache key
+- `src/proxy.rs`
+
+### `a9a89c1` · 2026-12-20 · test: player_check --bench and --proxy perf modes
+- `examples/player_check.rs`
+
 ### `8aa2aa9` · 2026-12-20 · docs: plan scrub/speed perf fixes and GIF settings (Phase 17)
 - `PHASES.md`
 
