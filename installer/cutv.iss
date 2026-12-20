@@ -1,5 +1,5 @@
-; Inno Setup script — exe-only installer. Requires the GStreamer/FFmpeg
-; runtime (vcpkg install + GST_PLUGIN_PATH/PATH) already set up on the target.
+; Inno Setup script — exe-only installer. Requires the FFmpeg runtime DLLs
+; (vcpkg install, with vcpkg's bin dir on PATH) already set up on the target.
 ; Built by scripts/release.mjs, which passes /DAppVersion=<Cargo.toml version>.
 ; Installs per-user (no UAC prompt), so the in-app updater can run it with
 ; /VERYSILENT and nothing pops up (src/updater.rs).
