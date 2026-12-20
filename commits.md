@@ -1,3 +1,6 @@
+### `02431f0` · 2026-12-21 · test: add export_check smoke-test example
+- `examples/export_check.rs`
+
 ### `f8a8d78` · 2026-12-21 · feat(ui): foldable side-panel sections (17g)
 - `src/app.rs`
 - `src/settings.rs`
