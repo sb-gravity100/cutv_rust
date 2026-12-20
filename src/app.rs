@@ -70,6 +70,9 @@ const ZOOM_MAX: f64 = 64.0;
 const MM_H: f32 = 14.0;
 /// Pointer rest time before a cached-frame scrub asks for the exact frame (18a).
 const SCRUB_SETTLE: Duration = Duration::from_millis(80);
+/// Status message lifetime in the video overlay bar (18h); errors stay longer.
+const STATUS_SECS: f64 = 4.0;
+const STATUS_ERR_SECS: f64 = 8.0;
 const TOAST_SECS: f64 = 5.0;
 const HELP: &str = "Press ? or F1 for keyboard shortcuts";
 
@@ -265,6 +268,9 @@ pub struct CutvApp {
     quit_ok: bool,
 
     status:       String,
+    /// Last status text seen by `tick` and when it changed (18h fade-out).
+    status_seen:  String,
+    status_at:    Instant,
     toasts:       Vec<Toast>,
     jobs:         Vec<Job>,
     active_job:   Option<usize>,
@@ -391,6 +397,8 @@ impl CutvApp {
             quit_confirm: false,
             quit_ok: false,
             status: HELP.into(),
+            status_seen: String::new(),
+            status_at: Instant::now(),
             toasts: Vec::new(),
             jobs: Vec::new(),
             active_job: None,
@@ -596,6 +604,15 @@ impl CutvApp {
             self.finish_export(r);
             changed = true;
         }
+
+        // ── Status message fade (18h) ─────────────────────────────────────────
+        if self.status != self.status_seen {
+            debug!("status: {}", self.status);
+            self.status_seen = self.status.clone();
+            self.status_at = Instant::now();
+            changed = true;
+        }
+        if self.status_at.elapsed().as_secs_f64() < self.status_life() + 0.5 { changed = true; }
 
         // ── Toasts expire (16k) ───────────────────────────────────────────────
         let before = self.toasts.len();
@@ -1644,8 +1661,7 @@ impl Render for CutvApp {
             .font_family(UI_FONT)
             .child(global)
             .child(main_row)
-            .child(self.render_progress())
-            .child(self.render_status(cx));
+            .child(self.render_progress());
 
         if self.recent_open { root = root.child(self.render_recent_menu(cx)); }
         if !self.toasts.is_empty() { root = root.child(self.render_toasts(cx)); }
@@ -1842,13 +1858,17 @@ impl CutvApp {
                 cx.notify();
             }))
             .child(surface);
+        // 18h: fps/decode readout plus the latest status message (fades out).
+        let mut bar = div().absolute().top(px(6.0)).left(px(8.0)).flex().items_center().gap(px(12.0))
+            .font_family(MONO).text_size(px(11.0)).text_color(rgba(0xffffffa0));
         if self.video_img.is_some() {
-            v = v.child(
-                div().absolute().top(px(6.0)).left(px(8.0))
-                    .font_family(MONO).text_size(px(11.0)).text_color(rgba(0xffffffa0))
-                    .child(format!("{:.0} fps  ·  decode {}x{}", self.measured_fps, self.video_dims.0, self.video_dims.1)),
-            );
+            bar = bar.child(format!("{:.0} fps  ·  decode {}x{}", self.measured_fps, self.video_dims.0, self.video_dims.1));
         }
+        if let Some((msg, col)) = self.status_overlay() {
+            bar = bar.child(div().font_family(UI_FONT).px(px(6.0)).rounded(px(3.0)).bg(rgba(0x00000090)).text_color(col).child(msg));
+        }
+        v = v.child(bar);
+        if let Some(u) = self.render_update_btn(cx) { v = v.child(u); }
         // 16j: hover preview of the nearest thumbnail, pinned to the bottom
         // of the video area right above the timeline.
         if let Some(ht) = self.hover_t
@@ -2518,6 +2538,24 @@ impl CutvApp {
                         })))))
     }
 
+    fn status_is_err(&self) -> bool {
+        let l = self.status.to_lowercase();
+        l.contains("error") || l.contains("fail") || l.contains("cannot") || l.contains("can't")
+    }
+
+    fn status_life(&self) -> f64 { if self.status_is_err() { STATUS_ERR_SECS } else { STATUS_SECS } }
+
+    /// Status message for the video overlay bar with its fade alpha (18h).
+    fn status_overlay(&self) -> Option<(String, Hsla)> {
+        let age = self.status_at.elapsed().as_secs_f64();
+        let life = self.status_life();
+        if self.status.is_empty() || age >= life { return None; }
+        let a = ((life - age) / 0.6).clamp(0.0, 1.0) as f32;
+        let mut col = if self.status_is_err() { c(C_OUT) } else { c(TXT) };
+        col.a = a;
+        Some((self.status.clone(), col))
+    }
+
     fn render_progress(&self) -> impl IntoElement {
         let frac = self.cut_progress.clamp(0.0, 1.0);
         div().flex_none().h(px(3.0)).w_full().bg(c(BG_DRK)).child(
@@ -2525,21 +2563,10 @@ impl CutvApp {
         )
     }
 
-    fn render_status(&self, cx: &mut Context<Self>) -> AnyElement {
-        let ready = self.update.lock().unwrap().clone();
-        let mut row = div()
-            .flex_none()
-            .h(px(22.0))
-            .w_full()
-            .bg(c(BG_DRK))
-            .pl(px(14.0))
-            .pr(px(6.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(div().text_size(px(11.0)).text_color(c(0xaaaaaa)).overflow_hidden().child(self.status.clone()));
-        if let Some(ready) = ready {
-            row = row.child(
+    /// "Update & restart" button, shown top-right on the video (18h; was in the status bar).
+    fn render_update_btn(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let ready = self.update.lock().unwrap().clone()?;
+        Some(div().absolute().top(px(4.0)).right(px(6.0)).child(
                 div().id("update_btn").h(px(18.0)).px(px(8.0)).flex().items_center().rounded(px(3.0))
                     .bg(c(C_SEL)).hover(|s| s.bg(c(C_SEL_HV))).cursor(CursorStyle::PointingHand)
                     .text_size(px(11.0)).text_color(c(TXT))
@@ -2550,8 +2577,6 @@ impl CutvApp {
                         crate::proxy::cleanup_all_proxies();
                         updater::install_and_restart(&ready, &this.path);
                     })),
-            );
-        }
-        row.into_any_element()
+        ).into_any_element())
     }
 }
