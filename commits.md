@@ -1,3 +1,7 @@
+### `2cf0931` · 2026-12-21 · fix(ui): keep timecode row centre fixed while zooming (18j)
+- `src/app.rs`
+- `PHASES.md`
+
 ### `47ca27c` · 2026-12-21 · docs: FILE_INDEX proxy naming for v4 segments
 - `FILE_INDEX.md`
 
