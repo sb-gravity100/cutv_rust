@@ -5,7 +5,7 @@
 //!   ... -- sample.mp4 --proxy [--bench]  (build/reuse the scrub proxy first, then run on it)
 //!   ... -- sample.mp4 --seg [--bench]    (Phase 18c: start as soon as the first proxy
 //!        segment is in, while the rest builds: seeks route per segment)
-//! CUTV_HWDEC=0 disables NVDEC on the source (Phase 18d before/after).
+//! --cpu-decode disables NVDEC on the source (Phase 18d before/after).
 //! The bench measures: paused seek-to-frame latency, a simulated timeline
 //! drag (one seek per 16 ms UI tick, gated on is_seeking like app.rs),
 //! gated +1 frame steps, and frames presented per second at 1x/2x/4x/8x.
@@ -104,6 +104,7 @@ fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let path = std::env::args().nth(1).expect("path");
     let has = |f: &str| std::env::args().any(|a| a == f);
+    if has("--cpu-decode") { proxy::set_hw_decode(Some(false)); }
     let mut segs = None;
     if has("--proxy") || has("--seg") {
         let t0 = Instant::now();
