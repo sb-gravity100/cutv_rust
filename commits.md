@@ -1,3 +1,6 @@
+### `8aa2aa9` · 2026-12-20 · docs: plan scrub/speed perf fixes and GIF settings (Phase 17)
+- `PHASES.md`
+
 ### `5af80ff` · 2026-12-20 · docs: tick Phase 16, index settings.rs and new app.rs layout
 - `PHASES.md`
 - `FILE_INDEX.md`
