@@ -1,11 +1,14 @@
-// CUTV main view (GPUI, Phase 15c). One `CutvApp` entity owns all
-// playback/UI state; `render()` rebuilds the element tree from it each
-// frame. A frame loop (`spawn_in` + 8 ms timer, see `new`) polls the
-// `Player`, proxy/thumbnail/export threads and calls `cx.notify()` only when
-// something changed. Custom drawing (video frame, timeline, crop overlay,
-// speed slider) is done in `canvas()` elements; mouse drags are tracked by
-// window-level move/up listeners so they keep working when the pointer
-// leaves the element that started them.
+// CUTV main view (GPUI). One `CutvApp` entity owns all playback/UI state;
+// `render()` rebuilds the element tree from it each frame. A frame loop
+// (`spawn_in` + 8 ms timer, see `new`) polls the `Player`, proxy/thumbnail/
+// export threads and calls `cx.notify()` only when something changed.
+//
+// Layout (Phase 16a): left column = video, timeline, timecodes, transport;
+// right side panel (Tab collapses it) = Trim / Speed / Crop / Export
+// sections, CUT/GIF buttons and the export list. Status bar at the bottom.
+// The shortcut help, quit confirmation, recent-files menu and toasts are
+// the only overlays. Custom drawing (video, timeline, crop, sliders) is done
+// in `canvas()` elements; drags use window-level mouse move/up listeners.
 
 use std::cell::Cell;
 use std::path::{Path, PathBuf};
@@ -17,59 +20,122 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use gpui::{
-    canvas, div, fill, font, point, prelude::*, px, rgb, rgba, AnyElement, App, Bounds,
+    canvas, div, fill, font, point, prelude::*, px, rgb, rgba, AnyElement, AnyView, App, Bounds,
     Context, CursorStyle, DispatchPhase, Div, ExternalPaths, FileDropEvent, FocusHandle,
     FontWeight, Hsla, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, SharedString, Stateful, Task,
-    TextAlign, TextRun, Window,
+    MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, ScrollEvent, SharedString,
+    Stateful, Task, TextAlign, TextRun, Window,
 };
-use log::{debug, trace, warn};
+use log::{debug, info, trace, warn};
 
 use crate::crop::{self, CropRect, Handle as CropHandle, Pt, Rf};
 use crate::gif::{self, GifOutcome};
-use crate::player::{DecodedFrame, Player};
+use crate::player::Player;
 use crate::proxy::spawn_proxy;
+use crate::settings::{self, Settings};
 use crate::thumbs::{ThumbData, spawn_thumbs};
 use crate::updater::{self, PendingUpdate};
-use crate::util::{fmt_speed, fmt_tc, Waker};
+use crate::util::{fmt_speed, fmt_tc, parse_tc, Waker};
 
 // ── Palette ───────────────────────────────────────────────────────────────────
 
 const BG:      u32 = 0x141414;
 const BG_DRK:  u32 = 0x0a0a0a;
+const BG_PNL:  u32 = 0x181818;
 const BTN:     u32 = 0x1e1e1e;
 const BTN_HV:  u32 = 0x2a2a2a;
 const TXT:     u32 = 0xdddddd;
-const TXT_DIM: u32 = 0x8a8a8a; // egui used 0x484848; GPUI's text rendering needs more contrast to stay legible
+const TXT_DIM: u32 = 0x8a8a8a;
 const C_IN:    u32 = 0x4eff91;
 const C_OUT:   u32 = 0xff5050;
+const C_SEL:   u32 = 0x2e7d32;
+const C_SEL_HV: u32 = 0x388e3c;
 const SEP_CLR: u32 = 0x222222;
 const MONO:    &str = "Consolas";
 const UI_FONT: &str = "Segoe UI";
 
+const PANEL_W: f32 = 300.0;
 const TL_H:    f32 = 58.0;
 const THUMB_W: f32 = 72.0;
 const THUMB_H: f32 = 44.0;
 const CROP_HANDLE_R: f32 = 14.0;
 const SPEED_MIN: f64 = 0.1;
 const SPEED_MAX: f64 = 10.0;
-const HELP: &str = "Space play  ←→ ±5s  ,. ±1f  I/O in/out  M mute  Enter cut  G gif";
+const ZOOM_MAX: f64 = 64.0;
+const TOAST_SECS: f64 = 5.0;
+const HELP: &str = "Press ? or F1 for keyboard shortcuts";
+
+/// Every shortcut, as listed by the help overlay (16b).
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Space", "Play / pause"),
+    ("← / →", "Back / forward 5 s"),
+    ("Shift + ← / →", "Nudge 1 s"),
+    ("Ctrl + ← / →", "Nudge 5 s"),
+    (", / .", "Previous / next frame (hold to repeat)"),
+    ("I / O", "Set IN / OUT at the playhead"),
+    ("Shift + I / O", "Jump to IN / OUT"),
+    ("Backspace", "Clear IN / OUT (whole video)"),
+    ("P", "Play IN → OUT once"),
+    ("L", "Loop IN → OUT on/off"),
+    ("↑ / ↓", "Volume up / down"),
+    ("M", "Mute"),
+    ("Enter", "CUT (export video)"),
+    ("G", "Export GIF"),
+    ("Tab", "Show / hide side panel"),
+    ("Ctrl + wheel", "Zoom the timeline (wheel pans when zoomed)"),
+    ("Shift + drag", "Keep crop aspect ratio"),
+    ("? / F1", "This help"),
+    ("Esc", "Close help / menu, cancel typing"),
+];
+
+const ASPECTS: &[(&str, Option<f32>)] = &[
+    ("Free", None), ("16:9", Some(16.0 / 9.0)), ("9:16", Some(9.0 / 16.0)),
+    ("1:1", Some(1.0)), ("4:3", Some(4.0 / 3.0)),
+];
 
 fn c(hex: u32) -> Hsla { rgb(hex).into() }
 
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Drag { In, Out, Pos, Crop(CropHandle), Speed }
+enum Drag { In, Out, Pos, Crop(CropHandle), Speed, Volume }
 
 enum CutResult { Done(String), Err(String) }
 
-/// Converts the player's frame to BGRA for `RenderImage`. The ffmpeg-next
-/// `Player` rewrite (Phase 15b) switches `DecodedFrame` to `bgra: Vec<u8>`;
-/// once it lands this becomes `(f.bgra, f.w, f.h)`. Until then the
-/// GStreamer player still hands out packed RGB24.
-fn frame_to_bgra(f: DecodedFrame) -> (Vec<u8>, u32, u32) {
-    (f.bgra, f.w, f.h)
+/// What a text field (16f/16i) is editing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum EditTarget { Cur, In, Out, Template }
+
+struct Edit { target: EditTarget, buf: String }
+
+#[derive(Clone, PartialEq, Debug)]
+enum JobState { Running, Done, Failed(String), Cancelled }
+
+/// One export in the panel's export list (16h).
+struct Job {
+    kind: &'static str,
+    name: String,
+    out_path: String,
+    cancel: Arc<AtomicBool>,
+    state: JobState,
+}
+
+struct Toast { msg: String, ok: bool, at: Instant, reveal: Option<String> }
+
+/// Tooltip view (16b).
+struct Tip(SharedString);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().bg(c(0x2b2b2b)).border_1().border_color(c(0x444444)).rounded(px(3.0))
+            .px(px(7.0)).py(px(3.0)).text_size(px(11.0)).text_color(c(TXT)).font_family(UI_FONT)
+            .child(self.0.clone())
+    }
+}
+
+fn tip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let t: SharedString = text.into();
+    move |_, cx| cx.new(|_| Tip(t.clone())).into()
 }
 
 /// Wraps a BGRA buffer as a GPUI image (GPUI's `RenderImage` stores BGRA
@@ -81,6 +147,27 @@ fn bgra_image(bgra: Vec<u8>, w: u32, h: u32) -> Option<Arc<RenderImage>> {
 
 fn pt(p: Point<Pixels>) -> Pt { Pt { x: p.x.as_f32(), y: p.y.as_f32() } }
 
+fn file_name(p: &str) -> String {
+    Path::new(p).file_name().unwrap_or_default().to_string_lossy().to_string()
+}
+
+fn trunc(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n).collect::<String>()) }
+}
+
+fn fmt_bytes(b: f64) -> String {
+    if b >= 1e9 { format!("{:.2} GB", b / 1e9) }
+    else if b >= 1e6 { format!("{:.1} MB", b / 1e6) }
+    else { format!("{:.0} KB", (b / 1e3).max(1.0)) }
+}
+
+/// Time as a filename-safe token, e.g. 00-01-02.500 -> "00m01s500".
+fn tc_token(t: f64) -> String {
+    let ms = (t.fract() * 1000.0).round() as u32;
+    let s = t as u64;
+    format!("{:02}h{:02}m{:02}s{:03}", s / 3600, (s % 3600) / 60, s % 60, ms)
+}
+
 // ── App ───────────────────────────────────────────────────────────────────────
 
 pub struct CutvApp {
@@ -89,6 +176,7 @@ pub struct CutvApp {
     fps:      f64,
     src_w:    u32,
     src_h:    u32,
+    src_bytes: u64,
 
     player: Player,
     video_img: Option<Arc<RenderImage>>,
@@ -101,7 +189,6 @@ pub struct CutvApp {
     pending_proxy: Arc<Mutex<Option<PathBuf>>>,
     proxy_active: Option<PathBuf>,
 
-    // Decode throughput (frames delivered by Player::poll per second).
     frames_this_sec: u32,
     fps_window_start: Instant,
     measured_fps: f32,
@@ -110,15 +197,24 @@ pub struct CutvApp {
     in_t:    f64,
     out_t:   f64,
     muted:   bool,
+    volume:  f32,
     speed:      f64,
     keep_pitch: bool,
     export_opts: crate::export::ExportOpts,
-    export_open: bool,
-    speed_open:  bool,
-    speed_closed_at: Option<Instant>, // click-outside close time, so the toggle button doesn't instantly reopen it
+    settings: Settings,
+    settings_dirty: bool,
+
+    // Trim helpers (16e)
+    loop_range: bool,
+    play_range: bool, // P: playing IN→OUT once
 
     thumbs:         Vec<(f64, Arc<RenderImage>)>,
     pending_thumbs: Arc<Mutex<Vec<ThumbData>>>,
+
+    // Timeline zoom/hover (16j)
+    tl_zoom:  f64,
+    tl_start: f64,
+    hover_t:  Option<f64>,
 
     drag: Option<Drag>,
     last_mouse: Pt,
@@ -126,13 +222,24 @@ pub struct CutvApp {
     crop_mode:  bool,
     crop_rect:  Option<CropRect>, // source-pixel coords; applies to CUT/GIF whenever Some
     crop_hover: Option<CropHandle>,
+    crop_aspect: Option<f32>,     // preset ratio (16g)
 
     kb_hold_dir:    i32,
     btn_hold_dir:   i32,
     frame_hold_dir: i32,
     next_hold_tick: Instant,
 
+    edit: Option<Edit>,
+    panel_collapsed: bool,
+    help_open: bool,
+    recent_open: bool,
+    quit_confirm: bool,
+    quit_ok: bool,
+
     status:       String,
+    toasts:       Vec<Toast>,
+    jobs:         Vec<Job>,
+    active_job:   Option<usize>,
     cut_progress: f32,
     cut_progress_shared: Arc<Mutex<f32>>,
     cut_result:   Arc<Mutex<Option<CutResult>>>,
@@ -148,6 +255,7 @@ pub struct CutvApp {
     video_bounds:  Rc<Cell<Rf>>,
     tl_bounds:     Rc<Cell<Rf>>,
     slider_bounds: Rc<Cell<Rf>>,
+    vol_bounds:    Rc<Cell<Rf>>,
 
     _frame_loop: Task<()>,
 }
@@ -158,6 +266,9 @@ impl CutvApp {
         window: &mut Window, cx: &mut Context<Self>,
     ) -> Self {
         debug!("src {src_w}x{src_h}  fps={fps:.3}  dur={duration:.3}s");
+        let mut st = settings::load();
+        st.push_recent(&path);
+        settings::save(&st);
 
         let dirty = Arc::new(AtomicBool::new(true));
         let d2 = dirty.clone();
@@ -165,14 +276,23 @@ impl CutvApp {
 
         let pending_thumbs = spawn_thumbs(path.clone(), duration, waker.clone());
         let mut player = Player::new(&path, duration, fps);
-        player.set_keep_pitch(true);
+        player.set_mute(st.muted);
+        player.set_volume(st.volume);
+        player.set_keep_pitch(st.keep_pitch);
+        if (st.speed - 1.0).abs() > 1e-6 { player.set_speed(st.speed); }
         let pending_proxy = spawn_proxy(path.clone(), waker.clone());
         let update = updater::spawn_check(waker.clone());
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        // Frame loop: polls player + background results ~120x/s.
+        // 16m: confirm before closing while an export runs; also remember
+        // the window size (16c).
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            weak.update(cx, |app, cx| app.should_close(window, cx)).unwrap_or(true)
+        });
+
         let frame_loop = cx.spawn_in(window, async move |this, cx| {
             debug!("frame loop started");
             loop {
@@ -184,8 +304,9 @@ impl CutvApp {
             }
         });
 
+        let src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         CutvApp {
-            path, duration, fps, src_w, src_h,
+            path, duration, fps, src_w, src_h, src_bytes,
             player,
             video_img: None,
             video_dims: (0, 0),
@@ -197,25 +318,40 @@ impl CutvApp {
             cur_t: 0.0,
             in_t: 0.0,
             out_t: duration,
-            muted: false,
-            speed: 1.0,
-            keep_pitch: true,
-            export_opts: Default::default(),
-            export_open: false,
-            speed_open: false,
-            speed_closed_at: None,
+            muted: st.muted,
+            volume: st.volume,
+            speed: st.speed,
+            keep_pitch: st.keep_pitch,
+            export_opts: st.export_opts(),
+            panel_collapsed: st.panel_collapsed,
+            settings: st,
+            settings_dirty: false,
+            loop_range: false,
+            play_range: false,
             thumbs: Vec::new(),
             pending_thumbs,
+            tl_zoom: 1.0,
+            tl_start: 0.0,
+            hover_t: None,
             drag: None,
             last_mouse: Pt { x: 0.0, y: 0.0 },
             crop_mode: false,
             crop_rect: None,
             crop_hover: None,
+            crop_aspect: None,
             kb_hold_dir: 0,
             btn_hold_dir: 0,
             frame_hold_dir: 0,
             next_hold_tick: Instant::now(),
+            edit: None,
+            help_open: false,
+            recent_open: false,
+            quit_confirm: false,
+            quit_ok: false,
             status: HELP.into(),
+            toasts: Vec::new(),
+            jobs: Vec::new(),
+            active_job: None,
             cut_progress: 0.0,
             cut_progress_shared: Arc::new(Mutex::new(0.0)),
             cut_result: Arc::new(Mutex::new(None)),
@@ -229,8 +365,50 @@ impl CutvApp {
             video_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             tl_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             slider_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
+            vol_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             _frame_loop: frame_loop,
         }
+    }
+
+    // ── Settings (16c) ────────────────────────────────────────────────────────
+
+    fn mark_settings(&mut self) {
+        trace!("settings marked dirty");
+        self.settings_dirty = true;
+    }
+
+    fn save_settings(&mut self) {
+        let s = &mut self.settings;
+        s.speed = self.speed;
+        s.keep_pitch = self.keep_pitch;
+        s.muted = self.muted;
+        s.volume = self.volume;
+        s.panel_collapsed = self.panel_collapsed;
+        s.set_export_opts(self.export_opts);
+        settings::save(s);
+        self.settings_dirty = false;
+    }
+
+    fn should_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let size = window.window_bounds().get_bounds().size;
+        self.settings.window_w = Some(size.width.as_f32());
+        self.settings.window_h = Some(size.height.as_f32());
+        debug!("window close requested (exporting={}, quit_ok={})", self.exporting, self.quit_ok);
+        self.save_settings();
+        if self.exporting && !self.quit_ok {
+            info!("close blocked: export running, asking for confirmation");
+            self.quit_confirm = true;
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn configure_player(&self, p: &mut Player) {
+        p.set_mute(self.muted);
+        p.set_volume(self.volume);
+        p.set_keep_pitch(self.keep_pitch);
+        if (self.speed - 1.0).abs() > 1e-6 { p.set_speed(self.speed); }
     }
 
     // ── Frame loop ────────────────────────────────────────────────────────────
@@ -252,11 +430,9 @@ impl CutvApp {
                 let was_playing = !self.player.paused;
                 let resume_at = self.player.position;
                 let mut new_player = Player::new(&proxy_path.to_string_lossy(), self.duration, self.fps);
+                self.configure_player(&mut new_player);
                 new_player.seek(resume_at);
                 if was_playing { new_player.play(); }
-                new_player.set_mute(self.muted);
-                if (self.speed - 1.0).abs() > 1e-6 { new_player.set_speed(self.speed); }
-                new_player.set_keep_pitch(self.keep_pitch);
                 self.player = new_player;
                 self.status = "Scrub proxy ready — seeking is now fast".into();
                 self.proxy_active = Some(proxy_path);
@@ -267,8 +443,8 @@ impl CutvApp {
         // ── Poll player ───────────────────────────────────────────────────────
         if let Some(f) = self.player.poll() {
             let tc = Instant::now();
-            let (bgra, w, h) = frame_to_bgra(f);
-            if let Some(img) = bgra_image(bgra, w, h) {
+            let (w, h) = (f.w, f.h);
+            if let Some(img) = bgra_image(f.bgra, w, h) {
                 if let Some(old) = self.video_img.replace(img) {
                     cx.drop_image(old, Some(window)); // free the previous frame's atlas texture
                 }
@@ -286,7 +462,6 @@ impl CutvApp {
             self.fps_window_start = Instant::now();
             changed = true;
         }
-        // While scrubbing, the playhead follows the pointer, not the decoder.
         if self.drag != Some(Drag::Pos) && (self.cur_t - self.player.position).abs() > 1e-9 {
             self.cur_t = self.player.position;
             changed = true;
@@ -294,6 +469,35 @@ impl CutvApp {
         if self.player.duration > 0.0 && (self.player.duration - self.duration).abs() > 1e-9 {
             self.duration = self.player.duration;
             changed = true;
+        }
+
+        // ── Range playback / loop (16e) ───────────────────────────────────────
+        if !self.player.paused && (self.loop_range || self.play_range)
+            && !self.player.is_seeking() && self.cur_t >= self.out_t - 1e-3
+        {
+            if self.loop_range {
+                debug!("loop: reached OUT {:.3}, back to IN {:.3}", self.out_t, self.in_t);
+                let t = self.in_t;
+                self.seek(t);
+            } else {
+                debug!("play range: reached OUT {:.3}, pausing", self.out_t);
+                self.player.pause();
+                self.play_range = false;
+            }
+            changed = true;
+        }
+        if self.player.paused && self.play_range && !self.player.is_seeking() {
+            trace!("play range ended by pause");
+            self.play_range = false;
+        }
+        // Keep the playhead visible while playing a zoomed timeline.
+        if self.tl_zoom > 1.0 && !self.player.paused {
+            let vd = self.view_dur();
+            if self.cur_t < self.tl_start || self.cur_t > self.tl_start + vd {
+                self.tl_start = self.cur_t;
+                self.clamp_view();
+                changed = true;
+            }
         }
 
         // ── Thumbnails ────────────────────────────────────────────────────────
@@ -310,28 +514,30 @@ impl CutvApp {
         if p != self.cut_progress { self.cut_progress = p; changed = true; }
         let cut_done = self.cut_result.lock().unwrap().take();
         if let Some(r) = cut_done {
-            self.status = match r {
-                CutResult::Done(n)  => format!("Saved: {n}"),
-                CutResult::Err(msg) => format!("Error: {}", msg.chars().take(80).collect::<String>()),
-            };
-            debug!("cut finished: {}", self.status);
-            self.finish_export();
+            let r = match r { CutResult::Done(n) => Ok(n), CutResult::Err(e) => Err(e) };
+            self.finish_export(r);
             changed = true;
         }
         let gif_done = self.gif_result.lock().unwrap().take();
         if let Some(r) = gif_done {
-            self.status = match r {
-                GifOutcome::Done(n)  => format!("Saved: {n}"),
-                GifOutcome::Err(msg) => format!("Error: {}", msg.chars().take(80).collect::<String>()),
-            };
-            debug!("gif finished: {}", self.status);
-            self.finish_export();
+            let r = match r { GifOutcome::Done(n) => Ok(n), GifOutcome::Err(e) => Err(e) };
+            self.finish_export(r);
             changed = true;
         }
+
+        // ── Toasts expire (16k) ───────────────────────────────────────────────
+        let before = self.toasts.len();
+        self.toasts.retain(|t| t.at.elapsed().as_secs_f64() < TOAST_SECS);
+        if self.toasts.len() != before { trace!("toast expired"); changed = true; }
 
         // ── Frame-step hold (keys , . and the 1f buttons) ─────────────────────
         let dir = if self.kb_hold_dir != 0 { self.kb_hold_dir } else { self.btn_hold_dir };
         if self.service_frame_hold(dir) { changed = true; }
+
+        if self.settings_dirty && self.drag.is_none() {
+            debug!("saving settings");
+            self.save_settings();
+        }
 
         if changed || !self.player.paused || self.drag.is_some() {
             cx.notify();
@@ -341,16 +547,54 @@ impl CutvApp {
         }
     }
 
-    fn finish_export(&mut self) {
+    /// Resolves the running export's job entry, status line and toast.
+    fn finish_export(&mut self, r: Result<String, String>) {
+        let job = self.active_job.take().and_then(|i| self.jobs.get_mut(i));
+        let cancelled = job.as_ref().is_some_and(|j| j.cancel.load(Ordering::Relaxed));
+        match (&r, job) {
+            (_, Some(j)) if cancelled => {
+                info!("export cancelled: {}", j.out_path);
+                if let Err(e) = std::fs::remove_file(&j.out_path) {
+                    debug!("cancelled export: no partial file removed ({e})");
+                }
+                j.state = JobState::Cancelled;
+                self.status = format!("Cancelled: {}", j.name);
+                self.toasts.push(Toast { msg: format!("Export cancelled: {}", j.name), ok: false, at: Instant::now(), reveal: None });
+            }
+            (Ok(name), j) => {
+                info!("export finished: {name}");
+                self.status = format!("Saved: {name}");
+                let reveal = j.map(|j| { j.state = JobState::Done; j.out_path.clone() });
+                self.toasts.push(Toast { msg: format!("Saved {name}"), ok: true, at: Instant::now(), reveal });
+            }
+            (Err(msg), j) => {
+                // UTF-8-safe truncation (char-based, never splits a code point).
+                let short = msg.chars().take(80).collect::<String>();
+                warn!("export failed: {msg}");
+                self.status = format!("Error: {short}");
+                if let Some(j) = j { j.state = JobState::Failed(short.clone()); }
+                self.toasts.push(Toast { msg: format!("Export failed: {short}"), ok: false, at: Instant::now(), reveal: None });
+            }
+        }
         self.cut_progress = 0.0;
         *self.cut_progress_shared.lock().unwrap() = 0.0;
         self.exporting = false;
+    }
+
+    fn cancel_job(&mut self, i: usize) {
+        if let Some(j) = self.jobs.get(i)
+            && j.state == JobState::Running {
+            info!("cancel requested for export {}", j.name);
+            j.cancel.store(true, Ordering::Relaxed);
+            self.status = format!("Cancelling {}…", j.name);
+        }
     }
 
     // ── Playback controls ─────────────────────────────────────────────────────
 
     fn toggle_play(&mut self) {
         debug!("toggle_play (paused={})", self.player.paused);
+        self.play_range = false;
         if self.player.paused { self.player.play(); } else { self.player.pause(); }
     }
 
@@ -361,11 +605,14 @@ impl CutvApp {
         self.cur_t = t; // optimistic; corrected by the next poll()
     }
 
-    /// Hold-to-repeat frame stepping: steps once on a fresh press, then
-    /// repeats at a cadence scaled to the source fps. Every step is gated
-    /// on `Player::is_seeking()` — a frame-exact seek can take real time on
-    /// a long-GOP source, and issuing a new one before the previous landed
-    /// means nothing ever completes. Returns true if it stepped.
+    fn nudge(&mut self, dt: f64) {
+        debug!("nudge {dt:+}s");
+        let t = self.cur_t + dt;
+        self.seek(t);
+    }
+
+    /// Hold-to-repeat frame stepping, gated on `Player::is_seeking()` so
+    /// each step lands before the next is issued. Returns true if it stepped.
     fn service_frame_hold(&mut self, dir: i32) -> bool {
         if dir == 0 {
             self.frame_hold_dir = 0;
@@ -416,10 +663,51 @@ impl CutvApp {
         self.status = "OUT set to end".into();
     }
 
+    fn clear_in_out(&mut self) {
+        debug!("IN/OUT cleared");
+        self.in_t = 0.0;
+        self.out_t = self.duration;
+        self.status = "IN/OUT cleared (whole video)".into();
+    }
+
+    fn jump_in(&mut self) { debug!("jump to IN"); let t = self.in_t; self.seek(t); }
+    fn jump_out(&mut self) { debug!("jump to OUT"); let t = self.out_t; self.seek(t); }
+
+    fn play_in_out(&mut self) {
+        debug!("play IN→OUT [{:.3} → {:.3}]", self.in_t, self.out_t);
+        let t = self.in_t;
+        self.seek(t);
+        self.player.play();
+        self.play_range = true;
+        self.status = "Playing IN → OUT".into();
+    }
+
+    fn toggle_loop(&mut self) {
+        self.loop_range = !self.loop_range;
+        debug!("loop range -> {}", self.loop_range);
+        self.status = if self.loop_range { "Loop IN → OUT: on".into() } else { "Loop IN → OUT: off".into() };
+        if self.loop_range && (self.cur_t < self.in_t || self.cur_t > self.out_t) {
+            let t = self.in_t;
+            self.seek(t);
+        }
+    }
+
     fn toggle_mute(&mut self) {
         self.muted = !self.muted;
         debug!("mute -> {}", self.muted);
         self.player.set_mute(self.muted);
+        self.mark_settings();
+    }
+
+    fn set_volume(&mut self, v: f32) {
+        let v = (v.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if (v - self.volume).abs() < 1e-6 { return; }
+        debug!("volume -> {v:.2}");
+        self.volume = v;
+        self.player.set_volume(v);
+        if self.muted && v > 0.0 { self.muted = false; self.player.set_mute(false); }
+        self.status = format!("Volume: {:.0}%", v * 100.0);
+        self.mark_settings();
     }
 
     fn set_speed(&mut self, s: f64) {
@@ -429,17 +717,21 @@ impl CutvApp {
         self.speed = s;
         self.player.set_speed(s);
         self.status = format!("Speed: {}×  (applies to preview and CUT/GIF export)", fmt_speed(s));
+        self.mark_settings();
     }
 
     fn set_keep_pitch(&mut self, keep: bool) {
         debug!("keep_pitch -> {keep}");
         self.keep_pitch = keep;
         self.player.set_keep_pitch(keep);
-        self.status = if keep {
-            "Keep pitch: on".into()
-        } else {
-            "Keep pitch: off — pitch will shift with speed".into()
-        };
+        self.status = if keep { "Keep pitch: on".into() } else { "Keep pitch: off — pitch will shift with speed".into() };
+        self.mark_settings();
+    }
+
+    fn toggle_panel(&mut self) {
+        self.panel_collapsed = !self.panel_collapsed;
+        debug!("panel collapsed -> {}", self.panel_collapsed);
+        self.mark_settings();
     }
 
     /// Native file-picker → `load_video`. Blocking (native modal dialog).
@@ -454,33 +746,36 @@ impl CutvApp {
     }
 
     fn open_path(&mut self, path: String, window: &mut Window) {
+        self.recent_open = false;
         match crate::probe::probe_video(&path) {
             Ok(info) => self.load_video(path, info, window),
             Err(e) => {
                 warn!("open failed: {e}");
                 self.status = format!("Open failed: {e}");
+                self.toasts.push(Toast { msg: format!("Could not open {}", file_name(&path)), ok: false, at: Instant::now(), reveal: None });
             }
         }
     }
 
     /// Swaps the app over to a newly opened video in place — same
-    /// initialization `new()` does. The old `Player` is dropped; the old
-    /// proxy file stays on disk (content-hash named, reused if reopened)
-    /// until `proxy::cleanup_all_proxies` sweeps on exit.
+    /// initialization `new()` does. Speed / pitch / volume carry over
+    /// (they're remembered settings now, 16c).
     fn load_video(&mut self, path: String, info: crate::probe::VideoInfo, window: &mut Window) {
         debug!("open: {path}  {}x{}  fps={:.3}  dur={:.3}s",
             info.width, info.height, info.fps, info.duration);
 
         self.proxy_active = None;
         self.pending_thumbs = spawn_thumbs(path.clone(), info.duration, self.waker.clone());
-        self.player = Player::new(&path, info.duration, info.fps);
-        self.player.set_mute(self.muted);
-        self.player.set_keep_pitch(true);
+        let mut player = Player::new(&path, info.duration, info.fps);
+        self.configure_player(&mut player);
+        self.player = player;
         self.pending_proxy = spawn_proxy(path.clone(), self.waker.clone());
 
-        let filename = Path::new(&path).file_name().unwrap_or_default().to_string_lossy().to_string();
-        window.set_window_title(&format!("CUTV v{}  —  {filename}", updater::VERSION));
+        window.set_window_title(&format!("CUTV v{}  —  {}", updater::VERSION, file_name(&path)));
+        self.settings.push_recent(&path);
+        self.mark_settings();
 
+        self.src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         self.path = path;
         self.duration = info.duration;
         self.fps = info.fps;
@@ -494,34 +789,43 @@ impl CutvApp {
         self.in_t = 0.0;
         self.out_t = info.duration;
         self.thumbs.clear();
+        self.tl_zoom = 1.0;
+        self.tl_start = 0.0;
+        self.hover_t = None;
         self.drag = None;
+        self.edit = None;
         self.crop_mode = false;
         self.crop_rect = None;
         self.crop_hover = None;
-        self.speed = 1.0;
-        self.keep_pitch = true;
+        self.loop_range = false;
+        self.play_range = false;
         self.frame_hold_dir = 0;
         self.status = HELP.into();
-        self.cut_progress = 0.0;
         // A still-running export keeps writing to the shared slots; leave
         // them alone so its result still clears the `exporting` guard.
         if !self.exporting {
+            self.cut_progress = 0.0;
             *self.cut_progress_shared.lock().unwrap() = 0.0;
             *self.cut_result.lock().unwrap() = None;
             *self.gif_result.lock().unwrap() = None;
         }
     }
 
+    // ── Crop (16g) ────────────────────────────────────────────────────────────
+
     fn toggle_crop_mode(&mut self) {
         self.crop_mode = !self.crop_mode;
         debug!("crop_mode -> {}", self.crop_mode);
         if self.crop_mode && self.crop_rect.is_none() {
-            self.crop_rect = Some(CropRect::default_for(self.src_w, self.src_h));
+            self.crop_rect = Some(match self.crop_aspect {
+                Some(r) => CropRect::with_aspect(self.src_w, self.src_h, r),
+                None => CropRect::default_for(self.src_w, self.src_h),
+            });
         }
         self.status = if self.crop_mode {
-            "Crop: drag handles to resize, drag inside to move".into()
+            "Crop: drag handles to resize, drag inside to move, Shift keeps the ratio".into()
         } else {
-            "crop mode off — crop still applies to CUT until cleared".into()
+            "Crop editing off — crop still applies to CUT/GIF until reset".into()
         };
     }
 
@@ -529,16 +833,55 @@ impl CutvApp {
         debug!("crop cleared");
         self.crop_rect = None;
         self.crop_mode = false;
-        self.status = "crop cleared".into();
+        self.status = "Crop cleared".into();
     }
 
+    fn set_crop_aspect(&mut self, a: Option<f32>) {
+        debug!("crop aspect -> {a:?}");
+        self.crop_aspect = a;
+        if let Some(r) = a {
+            self.crop_rect = Some(CropRect::with_aspect(self.src_w, self.src_h, r));
+            self.crop_mode = true;
+        } else if self.crop_rect.is_none() {
+            self.crop_rect = Some(CropRect::default_for(self.src_w, self.src_h));
+            self.crop_mode = true;
+        }
+    }
+
+    // ── Export ────────────────────────────────────────────────────────────────
+
+    /// Output path from the name template (16i): `{stem}`, `{kind}`, `{ts}`,
+    /// `{in}`, `{out}`; folder = chosen output folder or next to the source.
+    /// Never overwrites: appends `_2`, `_3`… if the name exists.
     fn export_out_path(&self, kind: &str, ext: &str) -> String {
         let p = Path::new(&self.path);
         let stem = p.file_stem().unwrap_or_default().to_string_lossy();
         let ts_str = Local::now().format("%Y%m%d-%H%M%S").to_string();
+        let mut name = self.settings.name_template
+            .replace("{stem}", &stem)
+            .replace("{kind}", kind)
+            .replace("{ts}", &ts_str)
+            .replace("{in}", &tc_token(self.in_t))
+            .replace("{out}", &tc_token(self.out_t));
+        name = name.chars().map(|ch| if "<>:\"/\\|?*".contains(ch) || ch.is_control() { '_' } else { ch }).collect();
+        let name = name.trim().trim_end_matches('.').to_string();
+        let name = if name.is_empty() { format!("{stem}_{kind}_{ts_str}") } else { name };
+
         // p.parent() is Some("") for a bare relative filename — use ".".
-        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        dir.join(format!("{stem}_{kind}_{ts_str}.{ext}")).to_string_lossy().to_string()
+        let src_dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let dir = match &self.settings.out_dir {
+            Some(d) if Path::new(d).is_dir() => PathBuf::from(d),
+            Some(d) => { warn!("output folder {d} missing; using source folder"); src_dir.to_path_buf() }
+            None => src_dir.to_path_buf(),
+        };
+        let mut out = dir.join(format!("{name}.{ext}"));
+        let mut n = 2;
+        while out.exists() {
+            debug!("output {} exists, trying suffix _{n}", out.display());
+            out = dir.join(format!("{name}_{n}.{ext}"));
+            n += 1;
+        }
+        out.to_string_lossy().to_string()
     }
 
     /// Shared pre-checks for CUT/GIF. Returns false (with status set) if
@@ -558,20 +901,33 @@ impl CutvApp {
         true
     }
 
+    fn start_job(&mut self, kind: &'static str, out_path: &str) -> Arc<AtomicBool> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.jobs.insert(0, Job {
+            kind, name: file_name(out_path), out_path: out_path.to_string(),
+            cancel: cancel.clone(), state: JobState::Running,
+        });
+        // Newest first: shift the active index (always the new job).
+        self.active_job = Some(0);
+        self.jobs.truncate(20);
+        debug!("job started: {kind} -> {out_path}");
+        cancel
+    }
+
     fn do_gif(&mut self) {
         if !self.export_precheck() { return; }
         let out_path = self.export_out_path("gif", "gif");
         debug!("gif  [{:.3} → {:.3}]  -> {out_path}", self.in_t, self.out_t);
-        self.status = format!("Exporting GIF → {}", Path::new(&out_path).file_name()
-            .unwrap_or_default().to_string_lossy());
+        self.status = format!("Exporting GIF → {}", file_name(&out_path));
         *self.cut_progress_shared.lock().unwrap() = 0.0;
         self.exporting = true;
+        let cancel = self.start_job("GIF", &out_path);
 
         gif::spawn_gif_export(
             self.path.clone(), self.in_t, self.out_t,
             self.src_w, self.src_h, self.crop_rect, self.speed,
             out_path, self.cut_progress_shared.clone(),
-            self.gif_result.clone(), self.waker.clone(),
+            self.gif_result.clone(), self.waker.clone(), cancel,
         );
     }
 
@@ -588,8 +944,7 @@ impl CutvApp {
     }
 
     /// Audio-only cut (unwired WIP carried over from the egui version: no
-    /// button or shortcut calls it yet). Same flow as `do_cut`, but runs
-    /// `export::cut_audio`.
+    /// button or shortcut calls it yet).
     #[allow(dead_code)]
     fn do_cut_audio(&mut self) {
         if !self.export_precheck() { return; }
@@ -599,8 +954,7 @@ impl CutvApp {
 
     fn spawn_cut(&mut self, out_path: String, audio_only: bool) {
         debug!("cut  [{:.3} → {:.3}] audio_only={audio_only}  -> {out_path}", self.in_t, self.out_t);
-        self.status = format!("Cutting → {}", Path::new(&out_path).file_name()
-            .unwrap_or_default().to_string_lossy());
+        self.status = format!("Cutting → {}", file_name(&out_path));
 
         let path        = self.path.clone();
         let in_t        = self.in_t;
@@ -614,6 +968,7 @@ impl CutvApp {
         let waker       = self.waker.clone();
         *cut_progress.lock().unwrap() = 0.0;
         self.exporting = true;
+        let cancel = self.start_job("CUT", &out_path);
 
         thread::spawn(move || {
             debug!(
@@ -627,13 +982,13 @@ impl CutvApp {
                 (progress_waker)();
             };
             let result = if audio_only {
-                crate::export::cut_audio(&path, &out_path, in_t, out_t, speed, keep_pitch, export_opts, on_progress)
+                crate::export::cut_audio(&path, &out_path, in_t, out_t, speed, keep_pitch, export_opts, &cancel, on_progress)
             } else {
-                crate::export::cut_video(&path, &out_path, in_t, out_t, crop_rect, speed, keep_pitch, export_opts, on_progress)
+                crate::export::cut_video(&path, &out_path, in_t, out_t, crop_rect, speed, keep_pitch, export_opts, &cancel, on_progress)
             };
             let result = match result {
                 Ok(()) => {
-                    let name = Path::new(&out_path).file_name().unwrap_or_default().to_string_lossy().to_string();
+                    let name = file_name(&out_path);
                     debug!("cut done: {name}");
                     CutResult::Done(name)
                 }
@@ -647,39 +1002,140 @@ impl CutvApp {
         });
     }
 
+    /// Estimated output duration and size (16l). Size is a rough guess:
+    /// custom bitrate × duration, else the source's average bitrate scaled
+    /// by the output pixel area and framerate.
+    fn estimate(&self) -> (f64, Option<f64>) {
+        let seg = (self.out_t - self.in_t).max(0.0);
+        let dur = seg / self.speed.max(0.01);
+        let audio_kbps = 160.0;
+        if let Some(kbps) = self.export_opts.bitrate_kbps {
+            return (dur, Some((kbps as f64 + audio_kbps) * 1000.0 / 8.0 * dur));
+        }
+        if self.src_bytes == 0 || self.duration <= 0.0 { return (dur, None); }
+        let src_rate = self.src_bytes as f64 / self.duration; // bytes per source second
+        let (cw, ch) = self.crop_rect.map_or((self.src_w as f64, self.src_h as f64), |r| (r.w as f64, r.h as f64));
+        let mut area = (cw * ch) / (self.src_w.max(1) as f64 * self.src_h.max(1) as f64);
+        if let Some(h) = self.export_opts.height
+            && (h as f64) < ch { area *= (h as f64 / ch).powi(2); }
+        let fps_f = self.export_opts.fps.map_or(1.0, |f| (f / self.fps.max(1.0)).min(1.0));
+        (dur, Some(src_rate * dur * area * fps_f))
+    }
+
+    // ── Text fields (16f / 16i) ───────────────────────────────────────────────
+
+    fn begin_edit(&mut self, target: EditTarget) {
+        let buf = match target {
+            EditTarget::Cur => fmt_tc(self.cur_t),
+            EditTarget::In => fmt_tc(self.in_t),
+            EditTarget::Out => fmt_tc(self.out_t),
+            EditTarget::Template => self.settings.name_template.clone(),
+        };
+        debug!("edit begin: {target:?}");
+        self.edit = Some(Edit { target, buf });
+    }
+
+    fn commit_edit(&mut self) {
+        let Some(e) = self.edit.take() else { return };
+        debug!("edit commit: {:?} = {:?}", e.target, e.buf);
+        if e.target == EditTarget::Template {
+            let t = e.buf.trim();
+            self.settings.name_template = if t.is_empty() { settings::DEFAULT_TEMPLATE.into() } else { t.to_string() };
+            self.status = format!("Name template: {}", self.settings.name_template);
+            self.mark_settings();
+            return;
+        }
+        let Some(t) = parse_tc(&e.buf) else {
+            debug!("edit: could not parse time {:?}", e.buf);
+            self.status = format!("Not a time: \"{}\" (use hh:mm:ss.mmm, mm:ss or seconds)", trunc(&e.buf, 30));
+            return;
+        };
+        let t = t.min(self.duration);
+        match e.target {
+            EditTarget::Cur => self.seek(t),
+            EditTarget::In => { self.in_t = t.min(self.out_t); self.status = format!("IN  =  {}", fmt_tc(self.in_t)); }
+            EditTarget::Out => { self.out_t = t.max(self.in_t); self.status = format!("OUT  =  {}", fmt_tc(self.out_t)); }
+            EditTarget::Template => {}
+        }
+    }
+
+    fn edit_key(&mut self, ev: &KeyDownEvent) {
+        let ks = &ev.keystroke;
+        let Some(e) = &mut self.edit else { return };
+        match ks.key.as_str() {
+            "enter" => self.commit_edit(),
+            "escape" => { debug!("edit cancelled"); self.edit = None; }
+            "backspace" => { e.buf.pop(); }
+            _ => {
+                if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform { return; }
+                if let Some(ch) = &ks.key_char
+                    && !ch.chars().any(|c| c.is_control()) && e.buf.chars().count() < 120 {
+                    e.buf.push_str(ch);
+                }
+            }
+        }
+    }
+
     // ── Input ─────────────────────────────────────────────────────────────────
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
-        if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
-            trace!("key {} ignored (modifier held)", ks.key);
+        let m = ks.modifiers;
+        // A text field swallows every key (shortcuts ignored while typing).
+        if self.edit.is_some() {
+            trace!("key {} -> text field", ks.key);
+            self.edit_key(ev);
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
-        // There are no text inputs in this UI (the bitrate field is a
-        // stepper), but the Export modal still swallows shortcuts while open.
-        if self.export_open {
-            if ks.key == "escape" || ks.key == "enter" {
-                debug!("export settings closed via {}", ks.key);
-                self.export_open = false;
-                cx.notify();
-            } else {
-                trace!("key {} ignored: export settings open", ks.key);
-            }
+        if m.alt || m.platform {
+            trace!("key {} ignored (alt/platform held)", ks.key);
             return;
         }
-        debug!("key down: {} held={}", ks.key, ev.is_held);
-        match ks.key.as_str() {
+        let key = ks.key.as_str();
+        let is_help = key == "f1" || key == "?" || ks.key_char.as_deref() == Some("?");
+        if self.quit_confirm {
+            if key == "escape" { debug!("quit confirm dismissed"); self.quit_confirm = false; cx.notify(); }
+            return;
+        }
+        if self.help_open {
+            if key == "escape" || is_help { debug!("help closed via {key}"); self.help_open = false; cx.notify(); }
+            return;
+        }
+        if m.control && key != "left" && key != "right" {
+            trace!("key {key} ignored (ctrl held)");
+            return;
+        }
+        debug!("key down: {key} shift={} ctrl={} held={}", m.shift, m.control, ev.is_held);
+        if is_help {
+            self.help_open = true;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+        match key {
             "space"  => self.toggle_play(),
-            "left"   => { let t = self.cur_t - 5.0; self.seek(t); }
-            "right"  => { let t = self.cur_t + 5.0; self.seek(t); }
+            "left" if m.shift => self.nudge(-1.0),
+            "right" if m.shift => self.nudge(1.0),
+            "left"   => self.nudge(-5.0),
+            "right"  => self.nudge(5.0),
             ","      => self.kb_hold_dir = -1,
             "."      => self.kb_hold_dir = 1,
+            "i" if m.shift => self.jump_in(),
+            "o" if m.shift => self.jump_out(),
             "i"      => self.set_in(),
             "o"      => self.set_out(),
+            "backspace" => self.clear_in_out(),
+            "p"      => self.play_in_out(),
+            "l"      => self.toggle_loop(),
+            "up"     => { let v = self.volume + 0.1; self.set_volume(v); }
+            "down"   => { let v = self.volume - 0.1; self.set_volume(v); }
             "m"      => self.toggle_mute(),
             "enter"  => self.do_cut(),
             "g"      => self.do_gif(),
-            "escape" => self.speed_open = false,
+            "tab"    => self.toggle_panel(),
+            "escape" => { self.recent_open = false; }
             _ => return,
         }
         cx.stop_propagation();
@@ -695,26 +1151,61 @@ impl CutvApp {
         }
     }
 
-    fn tl_hit(&self, x: f32, w: f32) -> Drag {
-        let in_x  = (self.in_t  / self.duration) as f32 * w;
-        let out_x = (self.out_t / self.duration) as f32 * w;
-        if (x - in_x).abs() < 10.0 { Drag::In }
-        else if (x - out_x).abs() < 10.0 { Drag::Out }
-        else { Drag::Pos }
+    // ── Timeline (zoom 16j) ───────────────────────────────────────────────────
+
+    fn view_dur(&self) -> f64 { (self.duration / self.tl_zoom).max(1e-6) }
+
+    fn clamp_view(&mut self) {
+        self.tl_zoom = self.tl_zoom.clamp(1.0, ZOOM_MAX);
+        let vd = self.view_dur();
+        self.tl_start = self.tl_start.clamp(0.0, (self.duration - vd).max(0.0));
+    }
+
+    fn t_to_x(&self, t: f64, r: Rf) -> f32 {
+        r.x + ((t - self.tl_start) / self.view_dur()) as f32 * r.w
     }
 
     fn timeline_t(&self, p: Pt) -> f64 {
         let b = self.tl_bounds.get();
         let x = (p.x - b.x).clamp(0.0, b.w);
-        (x / b.w.max(1.0)) as f64 * self.duration
+        (self.tl_start + (x / b.w.max(1.0)) as f64 * self.view_dur()).clamp(0.0, self.duration)
+    }
+
+    fn tl_hit(&self, p: Pt) -> Drag {
+        let b = self.tl_bounds.get();
+        let in_x = self.t_to_x(self.in_t, b);
+        let out_x = self.t_to_x(self.out_t, b);
+        if (p.x - in_x).abs() < 10.0 { Drag::In }
+        else if (p.x - out_x).abs() < 10.0 { Drag::Out }
+        else { Drag::Pos }
     }
 
     fn timeline_down(&mut self, p: Pt) {
-        let b = self.tl_bounds.get();
-        let hit = self.tl_hit(p.x - b.x, b.w);
-        debug!("timeline press at x={:.0} -> {hit:?}", p.x - b.x);
+        let hit = self.tl_hit(p);
+        debug!("timeline press at x={:.0} -> {hit:?}", p.x - self.tl_bounds.get().x);
         self.drag = Some(hit);
+        self.hover_t = None;
         self.apply_timeline_drag(p, true);
+    }
+
+    fn timeline_wheel(&mut self, ev: &ScrollEvent) {
+        let dy = ev.delta.pixel_delta(px(20.0)).y.as_f32() as f64;
+        if dy == 0.0 { return; }
+        let b = self.tl_bounds.get();
+        if ev.modifiers.control {
+            let p = pt(ev.position);
+            let anchor = self.timeline_t(p);
+            let frac = ((p.x - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
+            let factor = if dy > 0.0 { 1.25 } else { 0.8 };
+            self.tl_zoom = (self.tl_zoom * factor).clamp(1.0, ZOOM_MAX);
+            self.tl_start = anchor - frac * self.view_dur();
+            self.clamp_view();
+            debug!("timeline zoom -> ×{:.2} start={:.3}", self.tl_zoom, self.tl_start);
+        } else if self.tl_zoom > 1.0 {
+            self.tl_start -= dy / b.w.max(1.0) as f64 * self.view_dur();
+            self.clamp_view();
+            trace!("timeline pan -> start={:.3}", self.tl_start);
+        }
     }
 
     /// The playhead follows the pointer immediately, but a new seek is only
@@ -760,6 +1251,12 @@ impl CutvApp {
         self.set_speed((s * 100.0).round() / 100.0);
     }
 
+    fn volume_from_slider(&mut self, p: Pt) {
+        let b = self.vol_bounds.get();
+        let frac = ((p.x - b.x) / b.w.max(1.0)).clamp(0.0, 1.0);
+        self.set_volume(frac);
+    }
+
     fn global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let p = pt(ev.position);
         match self.drag {
@@ -769,14 +1266,24 @@ impl CutvApp {
                     let canvas = self.video_rect();
                     let d = Pt { x: p.x - self.last_mouse.x, y: p.y - self.last_mouse.y };
                     let delta = crop::canvas_to_source_delta(canvas, self.src_w, self.src_h, d);
-                    crop::apply_drag(&mut r, h, delta, self.src_w as f32, self.src_h as f32);
-                    r.clamp_to(self.src_w as f32, self.src_h as f32);
+                    let (sw, sh) = (self.src_w as f32, self.src_h as f32);
+                    crop::apply_drag(&mut r, h, delta, sw, sh);
+                    // 16g: preset ratio, or Shift = keep the current ratio.
+                    let ratio = self.crop_aspect.or_else(|| {
+                        self.crop_rect.filter(|_| ev.modifiers.shift).map(|o| o.w / o.h.max(1.0))
+                    });
+                    if let Some(ratio) = ratio {
+                        trace!("crop aspect enforced: {ratio:.3}");
+                        crop::enforce_aspect(&mut r, h, ratio, sw, sh);
+                    }
+                    r.clamp_to(sw, sh);
                     self.crop_rect = Some(r);
                 }
                 self.last_mouse = p;
                 cx.notify();
             }
             Some(Drag::Speed) => { self.speed_from_slider(p); cx.notify(); }
+            Some(Drag::Volume) => { self.volume_from_slider(p); cx.notify(); }
             None => {
                 if self.crop_mode {
                     let hover = self.crop_rect.and_then(|r| {
@@ -788,6 +1295,14 @@ impl CutvApp {
                         self.crop_hover = hover;
                         cx.notify();
                     }
+                }
+                // 16j: hover preview over the timeline.
+                let b = self.tl_bounds.get();
+                let hover_t = b.contains(p).then(|| self.timeline_t(p));
+                if hover_t != self.hover_t {
+                    trace!("timeline hover -> {hover_t:?}");
+                    self.hover_t = hover_t;
+                    cx.notify();
                 }
             }
         }
@@ -863,6 +1378,26 @@ impl Render for CutvApp {
         .absolute()
         .size_full();
 
+        let left = div()
+            .relative()
+            .flex_1()
+            .min_w(px(200.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(self.render_video(cx))
+            .child(self.render_timeline(cx))
+            .child(hsep())
+            .child(self.render_timecodes(cx))
+            .child(hsep())
+            .child(self.render_transport(cx));
+
+        let mut main_row = div().flex_1().min_h(px(100.0)).w_full().flex().flex_row().child(left);
+        if !self.panel_collapsed {
+            main_row = main_row.child(div().w(px(1.0)).h_full().flex_none().bg(c(SEP_CLR)))
+                .child(self.render_panel(cx));
+        }
+
         let mut root = div()
             .id("root")
             .track_focus(&self.focus)
@@ -885,20 +1420,14 @@ impl Render for CutvApp {
             .text_color(c(TXT))
             .font_family(UI_FONT)
             .child(global)
-            .child(self.render_video(cx))
-            .child(self.render_timeline(cx))
-            .child(hsep())
-            .child(self.render_timecodes())
-            .child(hsep())
-            .child(self.render_transport(cx))
-            .child(hsep())
-            .child(self.render_edit_row(cx))
-            .child(hsep())
+            .child(main_row)
             .child(self.render_progress())
             .child(self.render_status(cx));
 
-        if self.speed_open { root = root.child(self.render_speed_popup(cx)); }
-        if self.export_open { root = root.child(self.render_export_modal(cx)); }
+        if self.recent_open { root = root.child(self.render_recent_menu(cx)); }
+        if !self.toasts.is_empty() { root = root.child(self.render_toasts(cx)); }
+        if self.help_open { root = root.child(self.render_help(cx)); }
+        if self.quit_confirm { root = root.child(self.render_quit_confirm(cx)); }
         if self.file_hover {
             root = root.child(
                 div().absolute().size_full().bg(rgba(0x000000be)).p(px(14.0)).child(
@@ -915,8 +1444,8 @@ impl Render for CutvApp {
 
 fn hsep() -> Div { div().h(px(1.0)).w_full().flex_none().bg(c(SEP_CLR)) }
 
-/// Plain dark button. `fg` is the label colour.
-fn btn(id: &'static str, label: impl Into<SharedString>, fg: u32, h: f32) -> Stateful<Div> {
+/// Plain dark button with a tooltip (16b). `fg` is the label colour.
+fn btn(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, fg: u32, h: f32, tooltip: &str) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -931,23 +1460,40 @@ fn btn(id: &'static str, label: impl Into<SharedString>, fg: u32, h: f32) -> Sta
         .cursor(CursorStyle::PointingHand)
         .text_size(px(11.0))
         .text_color(c(fg))
+        .tooltip(tip(tooltip.to_string()))
         .child(label.into())
 }
 
-/// Selectable option chip used in the Export settings modal.
+/// Selectable option chip.
 fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
+        .px(px(8.0))
+        .py(px(3.0))
         .rounded(px(3.0))
-        .bg(c(if selected { 0x2e7d32 } else { BTN }))
-        .hover(move |s| s.bg(c(if selected { 0x388e3c } else { BTN_HV })))
+        .bg(c(if selected { C_SEL } else { BTN }))
+        .hover(move |s| s.bg(c(if selected { C_SEL_HV } else { BTN_HV })))
         .cursor(CursorStyle::PointingHand)
-        .text_size(px(14.0))
+        .text_size(px(12.0))
         .text_color(c(TXT))
         .child(label.into())
 }
+
+fn checkbox(id: &'static str, label: &'static str, on: bool, tooltip: &str) -> Stateful<Div> {
+    div().id(id).flex().items_center().gap(px(6.0)).cursor(CursorStyle::PointingHand)
+        .text_size(px(12.0))
+        .tooltip(tip(tooltip.to_string()))
+        .child(div().w(px(14.0)).h(px(14.0)).rounded(px(2.0)).border_1().border_color(c(TXT_DIM))
+            .bg(c(if on { C_IN } else { BTN })))
+        .child(label)
+}
+
+fn section(title: &'static str) -> Div {
+    div().pt(px(10.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::BOLD)
+        .text_color(c(TXT_DIM)).child(title.to_uppercase())
+}
+
+fn row() -> Div { div().flex().items_center().gap(px(6.0)).flex_wrap() }
 
 #[allow(clippy::too_many_arguments)]
 fn paint_text(window: &mut Window, cx: &mut App, s: &str, size_px: f32, color: Hsla, family: &str, x: f32, y: f32, right_align: bool) {
@@ -975,7 +1521,48 @@ fn rquad(r: Rf, radius: f32, color: Hsla) -> gpui::PaintQuad {
     gpui::quad(r.to_bounds(), px(radius), color, px(0.0), gpui::transparent_black(), gpui::BorderStyle::Solid)
 }
 
+/// Horizontal slider track + knob painted into a canvas; `bounds` records
+/// where it was laid out so drags can map x -> value.
+fn slider(bounds: Rc<Cell<Rf>>, frac: f32) -> impl IntoElement {
+    canvas(
+        move |b: Bounds<Pixels>, _, _| { bounds.set(Rf::from_bounds(b)); },
+        move |b, _, window, _| {
+            let r = Rf::from_bounds(b);
+            let cy = r.cy();
+            window.paint_quad(rquad(Rf { x: r.x, y: cy - 2.0, w: r.w, h: 4.0 }, 2.0, c(BTN_HV)));
+            window.paint_quad(rquad(Rf { x: r.x, y: cy - 2.0, w: r.w * frac, h: 4.0 }, 2.0, c(C_IN)));
+            let kx = r.x + r.w * frac;
+            window.paint_quad(rquad(Rf { x: kx - 6.0, y: cy - 6.0, w: 12.0, h: 12.0 }, 6.0, c(TXT)));
+        },
+    )
+    .size_full()
+}
+
 impl CutvApp {
+    /// A clickable value that turns into a text field when clicked (16f).
+    fn field(&self, id: &'static str, target: EditTarget, shown: String, color: u32, w: f32, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(e) = self.edit.as_ref().filter(|e| e.target == target) {
+            return div().id(id).w(px(w)).h(px(22.0)).px(px(5.0)).flex().items_center()
+                .bg(c(BG_DRK)).border_1().border_color(c(C_IN)).rounded(px(3.0))
+                .font_family(MONO).text_size(px(12.0)).text_color(c(TXT)).overflow_hidden()
+                .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    debug!("edit field: click outside, committing");
+                    this.commit_edit();
+                    cx.notify();
+                }))
+                .child(format!("{}▏", e.buf))
+                .into_any_element();
+        }
+        let hint = if target == EditTarget::Template { "Click to edit the name template" } else { "Click to type an exact time" };
+        div().id(id).w(px(w)).h(px(22.0)).px(px(5.0)).flex().items_center()
+            .rounded(px(3.0)).hover(|s| s.bg(c(BTN_HV))).cursor(CursorStyle::IBeam)
+            .font_family(MONO).text_size(px(12.0)).text_color(c(color)).overflow_hidden()
+            .tooltip(tip(hint))
+            .on_click(cx.listener(move |this, _, _, cx| { this.begin_edit(target); cx.notify(); }))
+            .child(shown)
+            .into_any_element()
+    }
+
     fn render_video(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.video_bounds.clone();
         let img = self.video_img.clone();
@@ -1029,42 +1616,74 @@ impl CutvApp {
                     .child(format!("{:.0} fps  ·  decode {}x{}", self.measured_fps, self.video_dims.0, self.video_dims.1)),
             );
         }
+        // 16j: hover preview of the nearest thumbnail, pinned to the bottom
+        // of the video area right above the timeline.
+        if let Some(ht) = self.hover_t
+            && self.drag.is_none() {
+            let near = self.thumbs.iter()
+                .min_by(|a, b| (a.0 - ht).abs().total_cmp(&(b.0 - ht).abs()))
+                .map(|(_, i)| i.clone());
+            let vb = self.video_bounds.get();
+            let tb = self.tl_bounds.get();
+            let (pw, ph) = (THUMB_W * 2.0, THUMB_H * 2.0);
+            let x = (self.t_to_x(ht, tb) - vb.x - pw / 2.0).clamp(0.0, (vb.w - pw).max(0.0));
+            let mut card = div().absolute().bottom(px(4.0)).left(px(x)).w(px(pw))
+                .flex().flex_col().items_center().gap(px(2.0))
+                .bg(rgba(0x000000c0)).rounded(px(3.0)).p(px(3.0));
+            if let Some(img) = near {
+                card = card.child(div().w(px(pw - 6.0)).h(px(ph)).child(canvas(|_, _, _| (), move |b, _, window, _| {
+                    let _ = window.paint_image(b, b, px(0.0).into(), img, 0, false);
+                }).size_full()));
+            }
+            v = v.child(card.child(div().font_family(MONO).text_size(px(11.0)).child(fmt_tc(ht))));
+        }
         v
     }
 
     fn render_timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.tl_bounds.clone();
         let thumbs = self.thumbs.clone();
-        let (dur, in_t, out_t, pos) = (self.duration.max(1e-6), self.in_t, self.out_t, self.cur_t);
+        let (start, vd, in_t, out_t, pos) = (self.tl_start, self.view_dur(), self.in_t, self.out_t, self.cur_t);
+        let hover = if self.drag.is_none() { self.hover_t } else { None };
+        let zoomed = self.tl_zoom > 1.0;
 
         let paint = canvas(
             move |b: Bounds<Pixels>, _, _| { bounds_cell.set(Rf::from_bounds(b)); },
             move |b, _, window, cx| {
                 let r = Rf::from_bounds(b);
-                let tx = |t: f64| r.x + (t / dur) as f32 * r.w;
+                let tx = |t: f64| r.x + ((t - start) / vd) as f32 * r.w;
                 window.paint_quad(fill(b, c(BG_DRK)));
-                for (t, img) in thumbs {
-                    let x0 = (tx(t) - THUMB_W / 2.0).clamp(r.x, (r.right() - THUMB_W).max(r.x));
-                    let tb = Rf { x: x0, y: r.y, w: THUMB_W, h: THUMB_H }.to_bounds();
-                    let _ = window.paint_image(tb, tb, px(0.0).into(), img, 0, false);
-                }
-                let (in_x, out_x) = (tx(in_t), tx(out_t));
-                let dim = rgba(0x00000078);
-                window.paint_quad(fill(Rf { x: r.x, y: r.y, w: (in_x - r.x).max(0.0), h: r.h }.to_bounds(), dim));
-                window.paint_quad(fill(Rf { x: out_x, y: r.y, w: (r.right() - out_x).max(0.0), h: r.h }.to_bounds(), dim));
+                window.with_content_mask(Some(gpui::ContentMask { bounds: b }), |window| {
+                    for (t, img) in thumbs {
+                        let x0 = tx(t) - THUMB_W / 2.0;
+                        if x0 > r.right() || x0 + THUMB_W < r.x { continue; }
+                        let x0 = if zoomed { x0 } else { x0.clamp(r.x, (r.right() - THUMB_W).max(r.x)) };
+                        let tb = Rf { x: x0, y: r.y, w: THUMB_W, h: THUMB_H }.to_bounds();
+                        let _ = window.paint_image(tb, tb, px(0.0).into(), img, 0, false);
+                    }
+                    let (in_x, out_x) = (tx(in_t).clamp(r.x, r.right()), tx(out_t).clamp(r.x, r.right()));
+                    let dim = rgba(0x00000078);
+                    window.paint_quad(fill(Rf { x: r.x, y: r.y, w: (in_x - r.x).max(0.0), h: r.h }.to_bounds(), dim));
+                    window.paint_quad(fill(Rf { x: out_x, y: r.y, w: (r.right() - out_x).max(0.0), h: r.h }.to_bounds(), dim));
 
-                for (x, col, left, label) in [(in_x, C_IN, true, "IN"), (out_x, C_OUT, false, "OUT")] {
-                    let col = c(col);
-                    window.paint_quad(fill(Rf { x: x - 1.0, y: r.y, w: 2.0, h: r.h }.to_bounds(), col));
-                    let dx = if left { 8.0 } else { -8.0 };
-                    tri(window, (x, r.y), (x + dx, r.y), (x, r.y + 11.0), col);
-                    let lx = if left { x + 4.0 } else { x - 4.0 };
-                    paint_text(window, cx, label, 9.0, col, UI_FONT, lx, r.y + 13.0, !left);
-                }
-
-                let ph = tx(pos);
-                window.paint_quad(fill(Rf { x: ph - 0.5, y: r.y, w: 1.0, h: r.h }.to_bounds(), gpui::white()));
-                tri(window, (ph - 5.0, r.y), (ph + 5.0, r.y), (ph, r.y + 9.0), gpui::white());
+                    for (t, col, left, label) in [(in_t, C_IN, true, "IN"), (out_t, C_OUT, false, "OUT")] {
+                        let x = tx(t);
+                        if x < r.x - 1.0 || x > r.right() + 1.0 { continue; }
+                        let col = c(col);
+                        window.paint_quad(fill(Rf { x: x - 1.0, y: r.y, w: 2.0, h: r.h }.to_bounds(), col));
+                        let dx = if left { 8.0 } else { -8.0 };
+                        tri(window, (x, r.y), (x + dx, r.y), (x, r.y + 11.0), col);
+                        let lx = if left { x + 4.0 } else { x - 4.0 };
+                        paint_text(window, cx, label, 9.0, col, UI_FONT, lx, r.y + 13.0, !left);
+                    }
+                    if let Some(h) = hover {
+                        let hx = tx(h);
+                        window.paint_quad(fill(Rf { x: hx - 0.5, y: r.y, w: 1.0, h: r.h }.to_bounds(), rgba(0xffffff60)));
+                    }
+                    let ph = tx(pos);
+                    window.paint_quad(fill(Rf { x: ph - 0.5, y: r.y, w: 1.0, h: r.h }.to_bounds(), gpui::white()));
+                    tri(window, (ph - 5.0, r.y), (ph + 5.0, r.y), (ph, r.y + 9.0), gpui::white());
+                });
             },
         )
         .absolute()
@@ -1081,213 +1700,226 @@ impl CutvApp {
                 this.timeline_down(pt(ev.position));
                 cx.notify();
             }))
+            .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                this.timeline_wheel(ev);
+                cx.notify();
+            }))
             .child(paint)
     }
 
-    fn render_timecodes(&self) -> impl IntoElement {
+    fn render_timecodes(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let zoom = if self.tl_zoom > 1.0 { format!("zoom ×{:.1}", self.tl_zoom) } else { String::new() };
         div()
-            .relative()
             .flex_none()
-            .h(px(36.0))
+            .h(px(34.0))
             .w_full()
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_between()
             .font_family(MONO)
-            .child(div().absolute().size_full().flex().items_center().justify_center()
-                .text_size(px(16.0)).text_color(c(TXT)).child(fmt_tc(self.cur_t)))
-            .child(div().absolute().left(px(14.0)).top(px(0.0)).h_full().flex().items_center()
-                .text_size(px(11.0)).text_color(c(C_IN)).child(format!("IN  {}", fmt_tc(self.in_t))))
-            .child(div().absolute().right(px(12.0)).top(px(0.0)).h_full().flex().items_center().gap(px(14.0))
-                .text_size(px(11.0))
-                .child(div().text_color(c(C_OUT)).child(format!("OUT  {}", fmt_tc(self.out_t))))
-                .child(div().text_color(c(TXT_DIM)).child(format!("/ {}", fmt_tc(self.duration)))))
+            .child(div().flex().items_center().gap(px(4.0))
+                .child(div().text_size(px(11.0)).text_color(c(C_IN)).child("IN"))
+                .child(self.field("tc_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx)))
+            .child(self.field("tc_cur", EditTarget::Cur, fmt_tc(self.cur_t), TXT, 104.0, cx))
+            .child(div().flex().items_center().gap(px(4.0))
+                .child(div().text_size(px(10.0)).text_color(c(TXT_DIM)).child(zoom))
+                .child(div().text_size(px(11.0)).text_color(c(C_OUT)).child("OUT"))
+                .child(self.field("tc_out", EditTarget::Out, fmt_tc(self.out_t), C_OUT, 100.0, cx))
+                .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child(format!("/ {}", fmt_tc(self.duration)))))
     }
 
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let playing = !self.player.paused;
-        div()
-            .flex_none()
-            .h(px(50.0))
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(4.0))
-            .child(btn("t_start", "|◀", TXT, 36.0).on_click(cx.listener(|this, _, _, cx| {
+        let (mute_lbl, mute_fg) = if self.muted { ("🔇", C_OUT) } else { ("🔊", TXT) };
+        let vol_frac = if self.muted { 0.0 } else { self.volume };
+        let vb = self.vol_bounds.clone();
+
+        let open = div().flex().items_center().gap(px(1.0))
+            .child(btn("t_open", "📂 Open", TXT, 32.0, "Open a video (or drop one on the window)")
+                .on_click(cx.listener(|this, _, window, cx| { debug!("Open clicked"); this.open_video(window); cx.notify(); })))
+            .child(btn("t_recent", "▾", TXT, 32.0, "Recent files").px(px(6.0))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.recent_open = !this.recent_open;
+                    debug!("recent menu -> {}", this.recent_open);
+                    cx.notify();
+                })));
+
+        let center = div().flex().items_center().gap(px(4.0))
+            .child(btn("t_start", "|◀", TXT, 32.0, "Go to start").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: to start"); this.seek(0.0); cx.notify();
             })))
-            .child(btn("t_back5", "◀◀", TXT, 36.0).on_click(cx.listener(|this, _, _, cx| {
-                debug!("transport: -5s"); let t = this.cur_t - 5.0; this.seek(t); cx.notify();
+            .child(btn("t_back5", "◀◀", TXT, 32.0, "Back 5 s  (←)").on_click(cx.listener(|this, _, _, cx| {
+                debug!("transport: -5s"); this.nudge(-5.0); cx.notify();
             })))
-            .child(btn("t_back1", "◀ 1f", TXT, 36.0).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(btn("t_back1", "◀ 1f", TXT, 32.0, "Previous frame  (,  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 debug!("transport: -1f pressed"); this.btn_hold_dir = -1; cx.notify();
             })))
             .child(
-                btn("t_play", if playing { "⏸  Pause" } else { "▶  Play" }, TXT, 36.0)
+                btn("t_play", if playing { "⏸  Pause" } else { "▶  Play" }, TXT, 32.0, "Play / pause  (Space)")
                     .w(px(88.0)).text_size(px(13.0)).font_weight(FontWeight::BOLD)
                     .on_click(cx.listener(|this, _, _, cx| { this.toggle_play(); cx.notify(); })),
             )
-            .child(btn("t_fwd1", "1f ▶", TXT, 36.0).on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(btn("t_fwd1", "1f ▶", TXT, 32.0, "Next frame  (.  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 debug!("transport: +1f pressed"); this.btn_hold_dir = 1; cx.notify();
             })))
-            .child(btn("t_fwd5", "▶▶", TXT, 36.0).on_click(cx.listener(|this, _, _, cx| {
-                debug!("transport: +5s"); let t = this.cur_t + 5.0; this.seek(t); cx.notify();
+            .child(btn("t_fwd5", "▶▶", TXT, 32.0, "Forward 5 s  (→)").on_click(cx.listener(|this, _, _, cx| {
+                debug!("transport: +5s"); this.nudge(5.0); cx.notify();
             })))
-            .child(btn("t_end", "▶|", TXT, 36.0).on_click(cx.listener(|this, _, _, cx| {
+            .child(btn("t_end", "▶|", TXT, 32.0, "Go to end").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: to end"); let d = this.duration; this.seek(d); cx.notify();
-            })))
-    }
-
-    fn render_edit_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let speed_fg = if (self.speed - 1.0).abs() > 1e-6 { TXT } else { TXT_DIM };
-        let export_custom = self.export_opts != Default::default();
-        let crop_fg = if self.crop_mode { TXT } else if self.crop_rect.is_some() { C_IN } else { TXT_DIM };
-        let (mute_lbl, mute_fg) = if self.muted { ("Muted", C_OUT) } else { ("Sound", TXT_DIM) };
-
-        let left = div().flex().items_center().gap(px(2.0))
-            .child(btn("e_in", "[ Set IN", C_IN, 34.0).on_click(cx.listener(|this, _, _, cx| { this.set_in(); cx.notify(); })))
-            .child(btn("e_out", "Set OUT ]", C_OUT, 34.0).on_click(cx.listener(|this, _, _, cx| { this.set_out(); cx.notify(); })))
-            .child(btn("e_from", "◀ From Start", TXT_DIM, 34.0).on_click(cx.listener(|this, _, _, cx| { this.cut_from_start(); cx.notify(); })))
-            .child(btn("e_to", "To End ▶", TXT_DIM, 34.0).on_click(cx.listener(|this, _, _, cx| { this.cut_to_end(); cx.notify(); })));
+            })));
 
         let right = div().flex().items_center().gap(px(4.0))
-            .child(btn("e_open", "📂 Open", TXT_DIM, 34.0).on_click(cx.listener(|this, _, window, cx| {
-                debug!("Open clicked"); this.open_video(window); cx.notify();
-            })))
-            .child(btn("e_crop", "⬚ CROP", crop_fg, 34.0)
-                .on_click(cx.listener(|this, _, _, cx| { this.toggle_crop_mode(); cx.notify(); }))
-                .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| { this.clear_crop(); cx.notify(); })))
-            .child(btn("e_gif", "GIF", TXT_DIM, 34.0).on_click(cx.listener(|this, _, _, cx| {
-                debug!("GIF clicked"); this.do_gif(); cx.notify();
-            })))
-            .child(btn("e_mute", mute_lbl, mute_fg, 34.0).on_click(cx.listener(|this, _, _, cx| { this.toggle_mute(); cx.notify(); })))
-            .child(btn("e_export", "⚙ Export", if self.export_open || export_custom { TXT } else { TXT_DIM }, 34.0)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.export_open = !this.export_open;
-                    debug!("export settings open -> {}", this.export_open);
+            .child(btn("t_mute", mute_lbl, mute_fg, 32.0, "Mute  (M)")
+                .on_click(cx.listener(|this, _, _, cx| { this.toggle_mute(); cx.notify(); })))
+            .child(div().id("vol").w(px(80.0)).h(px(20.0)).cursor(CursorStyle::PointingHand)
+                .tooltip(tip(format!("Volume {:.0}%  (↑ / ↓)", self.volume * 100.0)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    debug!("volume slider pressed");
+                    this.drag = Some(Drag::Volume);
+                    this.volume_from_slider(pt(ev.position));
                     cx.notify();
-                })))
-            .child(btn("e_speed", format!("{}×", fmt_speed(self.speed)), speed_fg, 34.0)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let just_closed = this.speed_closed_at.is_some_and(|t| t.elapsed() < Duration::from_millis(250));
-                    this.speed_open = !this.speed_open && !just_closed;
-                    debug!("speed popup open -> {}", this.speed_open);
-                    cx.notify();
-                })))
-            .child(btn("e_cut", "✂  CUT", 0x111111, 34.0)
-                .w(px(74.0)).bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
-                .text_size(px(13.0)).font_weight(FontWeight::BOLD)
-                .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })));
+                }))
+                .child(slider(vb, vol_frac)))
+            .child(btn("t_help", "?", TXT, 32.0, "Keyboard shortcuts  (? / F1)")
+                .on_click(cx.listener(|this, _, _, cx| { debug!("help button"); this.help_open = true; cx.notify(); })))
+            .child(btn("t_panel", if self.panel_collapsed { "◀ Panel" } else { "Panel ▶" }, TXT_DIM, 32.0, "Show / hide the side panel  (Tab)")
+                .on_click(cx.listener(|this, _, _, cx| { this.toggle_panel(); cx.notify(); })));
 
         div()
             .flex_none()
-            .h(px(40.0))
+            .h(px(46.0))
             .w_full()
-            .pt(px(6.0))
-            .px(px(10.0))
+            .px(px(8.0))
             .flex()
-            .items_start()
+            .items_center()
             .justify_between()
-            .child(left)
+            .gap(px(6.0))
+            .child(open)
+            .child(center)
             .child(right)
     }
 
-    fn render_speed_popup(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let bounds_cell = self.slider_bounds.clone();
-        let frac = ((self.speed / SPEED_MIN).ln() / (SPEED_MAX / SPEED_MIN).ln()).clamp(0.0, 1.0) as f32;
-        let slider = canvas(
-            move |b: Bounds<Pixels>, _, _| { bounds_cell.set(Rf::from_bounds(b)); },
-            move |b, _, window, _| {
-                let r = Rf::from_bounds(b);
-                let cy = r.cy();
-                window.paint_quad(rquad(Rf { x: r.x, y: cy - 2.0, w: r.w, h: 4.0 }, 2.0, c(BTN_HV)));
-                window.paint_quad(rquad(Rf { x: r.x, y: cy - 2.0, w: r.w * frac, h: 4.0 }, 2.0, c(C_IN)));
-                let kx = r.x + r.w * frac;
-                window.paint_quad(rquad(Rf { x: kx - 7.0, y: cy - 7.0, w: 14.0, h: 14.0 }, 7.0, c(TXT)));
-            },
-        )
-        .size_full();
-
+    fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
-            .id("speed_popup")
-            .occlude()
-            .absolute()
-            .right(px(90.0))
-            .bottom(px(75.0))
-            .w(px(220.0))
-            .p(px(10.0))
+            .id("panel")
+            .w(px(PANEL_W))
+            .flex_none()
+            .h_full()
+            .overflow_y_scroll()
+            .bg(c(BG_PNL))
+            .px(px(12.0))
+            .pb(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .bg(c(BG))
-            .border_1()
-            .border_color(c(0x333333))
-            .rounded(px(4.0))
-            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                if this.speed_open && this.drag != Some(Drag::Speed) {
-                    debug!("speed popup closed (click outside)");
-                    this.speed_open = false;
-                    this.speed_closed_at = Some(Instant::now());
-                    cx.notify();
-                }
-            }))
-            .child(div().text_size(px(10.0)).text_color(c(TXT_DIM)).child("Speed (preview + export)"))
-            .child(
-                div().flex().items_center().gap(px(8.0))
-                    .child(
-                        div().id("speed_slider").h(px(20.0)).flex_1().cursor(CursorStyle::PointingHand)
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
-                                debug!("speed slider pressed");
-                                this.drag = Some(Drag::Speed);
-                                this.speed_from_slider(pt(ev.position));
-                                cx.notify();
-                            }))
-                            .child(slider),
-                    )
-                    .child(div().w(px(48.0)).font_family(MONO).text_size(px(11.0)).child(format!("{:.2}×", self.speed))),
-            )
-            .child(
-                div().id("keep_pitch").flex().items_center().gap(px(6.0)).cursor(CursorStyle::PointingHand)
-                    .text_size(px(12.0))
-                    .child(div().w(px(14.0)).h(px(14.0)).rounded(px(2.0)).border_1().border_color(c(TXT_DIM))
-                        .bg(c(if self.keep_pitch { C_IN } else { BTN })))
-                    .child("Keep pitch")
-                    .on_click(cx.listener(|this, _, _, cx| { let k = !this.keep_pitch; this.set_keep_pitch(k); cx.notify(); })),
-            )
-            .child(btn("speed_reset", "Reset to 1×", TXT, 24.0).on_click(cx.listener(|this, _, _, cx| {
-                this.set_speed(1.0); cx.notify();
-            })))
+            .gap(px(4.0))
+            .child(self.render_trim(cx))
+            .child(self.render_speed(cx))
+            .child(self.render_crop(cx))
+            .child(self.render_export(cx))
+            .child(self.render_jobs(cx))
     }
 
-    fn render_export_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_trim(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let len = (self.out_t - self.in_t).max(0.0);
+        div().flex().flex_col().gap(px(4.0))
+            .child(section("Trim"))
+            .child(row()
+                .child(div().w(px(30.0)).text_size(px(12.0)).text_color(c(C_IN)).child("IN"))
+                .child(self.field("p_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx))
+                .child(btn("p_set_in", "Set", C_IN, 22.0, "Set IN at the playhead  (I)").on_click(cx.listener(|this, _, _, cx| { this.set_in(); cx.notify(); })))
+                .child(btn("p_jump_in", "Go", TXT, 22.0, "Jump to IN  (Shift+I)").on_click(cx.listener(|this, _, _, cx| { this.jump_in(); cx.notify(); }))))
+            .child(row()
+                .child(div().w(px(30.0)).text_size(px(12.0)).text_color(c(C_OUT)).child("OUT"))
+                .child(self.field("p_out", EditTarget::Out, fmt_tc(self.out_t), C_OUT, 100.0, cx))
+                .child(btn("p_set_out", "Set", C_OUT, 22.0, "Set OUT at the playhead  (O)").on_click(cx.listener(|this, _, _, cx| { this.set_out(); cx.notify(); })))
+                .child(btn("p_jump_out", "Go", TXT, 22.0, "Jump to OUT  (Shift+O)").on_click(cx.listener(|this, _, _, cx| { this.jump_out(); cx.notify(); }))))
+            .child(div().text_size(px(12.0)).text_color(c(TXT_DIM)).child(format!("Length  {}", fmt_tc(len))))
+            .child(row()
+                .child(btn("p_from", "From start", TXT_DIM, 22.0, "Move IN to the start").on_click(cx.listener(|this, _, _, cx| { this.cut_from_start(); cx.notify(); })))
+                .child(btn("p_to", "To end", TXT_DIM, 22.0, "Move OUT to the end").on_click(cx.listener(|this, _, _, cx| { this.cut_to_end(); cx.notify(); })))
+                .child(btn("p_clear", "Clear", TXT_DIM, 22.0, "Clear IN/OUT  (Backspace)").on_click(cx.listener(|this, _, _, cx| { this.clear_in_out(); cx.notify(); }))))
+            .child(row()
+                .child(btn("p_play_range", "▶ Play IN→OUT", TXT, 22.0, "Play the selection once  (P)").on_click(cx.listener(|this, _, _, cx| { this.play_in_out(); cx.notify(); })))
+                .child(chip("p_loop", "⟳ Loop", self.loop_range).tooltip(tip("Loop the selection  (L)"))
+                    .on_click(cx.listener(|this, _, _, cx| { this.toggle_loop(); cx.notify(); }))))
+    }
+
+    fn render_speed(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let frac = ((self.speed / SPEED_MIN).ln() / (SPEED_MAX / SPEED_MIN).ln()).clamp(0.0, 1.0) as f32;
+        let sb = self.slider_bounds.clone();
+        div().flex().flex_col().gap(px(6.0))
+            .child(section("Speed"))
+            .child(div().flex().items_center().gap(px(8.0))
+                .child(div().id("speed_slider").h(px(20.0)).flex_1().cursor(CursorStyle::PointingHand)
+                    .tooltip(tip("Playback and export speed, 0.1× – 10×"))
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                        debug!("speed slider pressed");
+                        this.drag = Some(Drag::Speed);
+                        this.speed_from_slider(pt(ev.position));
+                        cx.notify();
+                    }))
+                    .child(slider(sb, frac)))
+                .child(div().w(px(48.0)).font_family(MONO).text_size(px(12.0)).child(format!("{:.2}×", self.speed))))
+            .child(row()
+                .child(checkbox("keep_pitch", "Keep pitch", self.keep_pitch, "Keep the audio pitch when the speed changes")
+                    .on_click(cx.listener(|this, _, _, cx| { let k = !this.keep_pitch; this.set_keep_pitch(k); cx.notify(); })))
+                .child(btn("speed_reset", "Reset 1×", TXT_DIM, 22.0, "Back to normal speed")
+                    .on_click(cx.listener(|this, _, _, cx| { this.set_speed(1.0); cx.notify(); }))))
+    }
+
+    fn render_crop(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let readout = match self.crop_rect {
+            Some(r) => format!("{} × {}  at  {}, {}", r.w.round() as i32, r.h.round() as i32, r.x.round() as i32, r.y.round() as i32),
+            None => format!("Off  (full {} × {})", self.src_w, self.src_h),
+        };
+        let mut aspects = row();
+        for (i, (label, a)) in ASPECTS.iter().copied().enumerate() {
+            aspects = aspects.child(chip(("aspect", i), label, self.crop_aspect == a && self.crop_rect.is_some())
+                .on_click(cx.listener(move |this, _, _, cx| { this.set_crop_aspect(a); cx.notify(); })));
+        }
+        div().flex().flex_col().gap(px(6.0))
+            .child(section("Crop"))
+            .child(row()
+                .child(chip("crop_toggle", if self.crop_mode { "Editing crop" } else { "Edit crop" }, self.crop_mode)
+                    .tooltip(tip("Show the crop box on the video to drag / resize it"))
+                    .on_click(cx.listener(|this, _, _, cx| { this.toggle_crop_mode(); cx.notify(); })))
+                .child(btn("crop_reset", "Reset", TXT_DIM, 22.0, "Remove the crop")
+                    .on_click(cx.listener(|this, _, _, cx| { this.clear_crop(); cx.notify(); }))))
+            .child(div().font_family(MONO).text_size(px(12.0)).text_color(c(if self.crop_rect.is_some() { C_IN } else { TXT_DIM })).child(readout))
+            .child(aspects)
+            .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child("Shift-drag a handle to keep the ratio"))
+    }
+
+    fn render_export(&self, cx: &mut Context<Self>) -> impl IntoElement {
         type Opts = crate::export::ExportOpts;
         let o = self.export_opts;
         let (src_fps, src_h) = (self.fps, self.src_h);
-        let hint = |t: &'static str| div().text_size(px(13.0)).text_color(c(0x9a9a9a)).child(t);
-        let section = |t: &'static str| div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child(t);
-        let label = |t: &'static str| div().w(px(130.0)).flex_none().text_size(px(15.0)).child(t);
-        let sep = || div().h(px(1.0)).w_full().bg(c(0x333333));
+        let label = |t: &'static str| div().text_size(px(12.0)).text_color(c(TXT_DIM)).child(t);
+        let weak = cx.weak_entity();
         let set = |f: Box<dyn Fn(&mut Opts)>| {
-            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _: &mut Window, cx: &mut Context<Self>| {
-                f(&mut this.export_opts);
-                debug!("export opts -> {:?}", this.export_opts);
-                cx.notify();
-            })
+            let w = weak.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = w.update(cx, |this, cx| {
+                    f(&mut this.export_opts);
+                    debug!("export opts -> {:?}", this.export_opts);
+                    this.mark_settings();
+                    cx.notify();
+                });
+            }
         };
 
-        // Resolution (target height, aspect kept)
-        let mut res = div().flex().flex_wrap().gap(px(6.0))
-            .child(chip("res_src", format!("Source ({src_h}p)"), o.height.is_none()).on_click(set(Box::new(|o| o.height = None))));
-        for (i, p) in [2160u32, 1440, 1080, 720, 480, 360, 240].into_iter().enumerate() {
+        let mut res = row().child(chip("res_src", format!("Source ({src_h}p)"), o.height.is_none()).on_click(set(Box::new(|o| o.height = None))));
+        for (i, p) in [2160u32, 1440, 1080, 720, 480, 360].into_iter().enumerate() {
             res = res.child(chip(("res", i), format!("{p}p"), o.height == Some(p)).on_click(set(Box::new(move |o| o.height = Some(p)))));
         }
-        // Framerate
-        let mut fr = div().flex().flex_wrap().gap(px(6.0))
-            .child(chip("fps_src", format!("Source ({src_fps:.0} fps)"), o.fps.is_none()).on_click(set(Box::new(|o| o.fps = None))));
-        for (i, f) in [60.0f64, 50.0, 30.0, 25.0, 24.0, 15.0].into_iter().enumerate() {
+        let mut fr = row().child(chip("fps_src", format!("Source ({src_fps:.0})"), o.fps.is_none()).on_click(set(Box::new(|o| o.fps = None))));
+        for (i, f) in [60.0f64, 30.0, 25.0, 24.0, 15.0].into_iter().enumerate() {
             fr = fr.child(chip(("fps", i), format!("{f:.0}"), o.fps == Some(f)).on_click(set(Box::new(move |o| o.fps = Some(f)))));
         }
-        // Bitrate: Automatic / Custom + stepper (this UI has no free text entry)
-        let mut br = div().flex().items_center().gap(px(6.0))
-            .child(chip("br_auto", "Automatic", o.bitrate_kbps.is_none()).on_click(set(Box::new(|o| o.bitrate_kbps = None))))
+        let mut br = row()
+            .child(chip("br_auto", "Auto", o.bitrate_kbps.is_none()).on_click(set(Box::new(|o| o.bitrate_kbps = None))))
             .child(chip("br_custom", "Custom", o.bitrate_kbps.is_some()).on_click(set(Box::new(|o| {
                 if o.bitrate_kbps.is_none() { o.bitrate_kbps = Some(8000); }
             }))));
@@ -1302,72 +1934,232 @@ impl CutvApp {
             };
             br = br
                 .child(chip("br_dec", "−", false).on_click(set(step(-500))))
-                .child(div().w(px(100.0)).text_size(px(15.0)).font_family(MONO).flex().justify_center().child(format!("{b} kbps")))
+                .child(div().font_family(MONO).text_size(px(12.0)).child(format!("{b} kbps")))
                 .child(chip("br_inc", "+", false).on_click(set(step(500))));
         }
 
-        let normalize_row = div().id("normalize").flex().items_center().gap(px(8.0)).cursor(CursorStyle::PointingHand)
-            .text_size(px(15.0))
-            .child(div().w(px(16.0)).h(px(16.0)).rounded(px(2.0)).border_1().border_color(c(TXT_DIM))
-                .bg(c(if o.normalize { C_IN } else { BTN })))
-            .child("Normalize codecs")
-            .on_click(set(Box::new(|o| o.normalize = !o.normalize)));
-        let reset = set(Box::new(|o| *o = Default::default()));
+        let folder = match &self.settings.out_dir {
+            Some(d) => trunc(&file_name(d), 22),
+            None => "Next to source".into(),
+        };
+        let (est_dur, est_size) = self.estimate();
+        let est = match est_size {
+            Some(b) => format!("Output ≈ {}  ·  ≈ {}", fmt_tc(est_dur), fmt_bytes(b)),
+            None => format!("Output ≈ {}", fmt_tc(est_dur)),
+        };
 
-        let panel = div()
-            .id("export_panel")
+        div().flex().flex_col().gap(px(6.0))
+            .child(section("Export"))
+            .child(checkbox("normalize", "Normalize (H.264 + AAC .mp4)", o.normalize,
+                    "On: always H.264/AAC in .mp4, plays everywhere. Off: keep the source codec and container.")
+                .on_click(set(Box::new(|o| o.normalize = !o.normalize))))
+            .child(label("Resolution")).child(res)
+            .child(label("Framerate")).child(fr)
+            .child(label("Bitrate")).child(br)
+            .child(label("File name  ({stem} {kind} {ts} {in} {out})"))
+            .child(self.field("tpl", EditTarget::Template, self.settings.name_template.clone(), TXT, PANEL_W - 24.0, cx))
+            .child(row()
+                .child(div().text_size(px(12.0)).text_color(c(TXT_DIM)).child("Folder"))
+                .child(btn("out_dir", folder, TXT, 22.0, "Choose the output folder").on_click(cx.listener(|this, _, _, cx| {
+                    debug!("output folder picker");
+                    if let Some(d) = rfd::FileDialog::new().set_title("Output folder").pick_folder() {
+                        let d = d.to_string_lossy().to_string();
+                        info!("output folder -> {d}");
+                        this.settings.out_dir = Some(d);
+                        this.mark_settings();
+                    } else {
+                        debug!("output folder picker cancelled");
+                    }
+                    cx.notify();
+                })))
+                .child(btn("out_dir_reset", "↺", TXT_DIM, 22.0, "Save next to the source file").on_click(cx.listener(|this, _, _, cx| {
+                    debug!("output folder reset to source folder");
+                    this.settings.out_dir = None;
+                    this.mark_settings();
+                    cx.notify();
+                }))))
+            .child(div().text_size(px(12.0)).text_color(c(TXT)).child(est))
+            .child(row()
+                .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
+                    .on_click(set(Box::new(|o| *o = Default::default())))))
+            .child(div().pt(px(8.0)).flex().gap(px(6.0))
+                .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
+                    .flex_1().bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
+                    .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                    .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
+                .child(btn("gif", "GIF", TXT, 40.0, "Export IN → OUT as an animated GIF  (G)")
+                    .w(px(80.0)).text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                    .on_click(cx.listener(|this, _, _, cx| { debug!("GIF clicked"); this.do_gif(); cx.notify(); }))))
+    }
+
+    fn render_jobs(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.jobs.is_empty() { return div().into_any_element(); }
+        let mut list = div().flex().flex_col().gap(px(6.0)).child(section("Exports"));
+        for (i, j) in self.jobs.iter().enumerate() {
+            let (state, col) = match &j.state {
+                JobState::Running => (format!("{:.0}%", self.cut_progress * 100.0), TXT),
+                JobState::Done => ("Done".into(), C_IN),
+                JobState::Failed(_) => ("Failed".into(), C_OUT),
+                JobState::Cancelled => ("Cancelled".into(), TXT_DIM),
+            };
+            let mut item = div().flex().flex_col().gap(px(3.0)).p(px(6.0)).rounded(px(3.0)).bg(c(BTN))
+                .child(div().flex().justify_between().gap(px(6.0)).text_size(px(12.0))
+                    .child(div().overflow_hidden().child(format!("{}  {}", j.kind, trunc(&j.name, 26))))
+                    .child(div().flex_none().text_color(c(col)).child(state)));
+            if let JobState::Failed(msg) = &j.state {
+                item = item.child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child(msg.clone()));
+            }
+            match j.state {
+                JobState::Running => {
+                    let frac = self.cut_progress.clamp(0.0, 1.0);
+                    item = item
+                        .child(div().h(px(3.0)).w_full().bg(c(BG_DRK)).child(div().h_full().w(gpui::relative(frac)).bg(c(C_IN))))
+                        .child(btn(("job_cancel", i), "Cancel", C_OUT, 20.0, "Stop this export and delete the partial file")
+                            .on_click(cx.listener(move |this, _, _, cx| { this.cancel_job(i); cx.notify(); })));
+                }
+                JobState::Done => {
+                    let p = j.out_path.clone();
+                    item = item.child(btn(("job_show", i), "Show in folder", TXT, 20.0, "Open Explorer with the file selected")
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            debug!("reveal {p}");
+                            cx.reveal_path(Path::new(&p));
+                        })));
+                }
+                _ => {}
+            }
+            list = list.child(item);
+        }
+        list.into_any_element()
+    }
+
+    fn render_recent_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut menu = div()
+            .id("recent_menu")
             .occlude()
-            .w(px(520.0))
-            .p(px(18.0))
+            .absolute()
+            .left(px(8.0))
+            .bottom(px(70.0))
+            .w(px(360.0))
+            .p(px(6.0))
             .flex()
             .flex_col()
-            .gap(px(10.0))
+            .gap(px(2.0))
             .bg(c(BG))
             .border_1()
             .border_color(c(0x333333))
-            .rounded(px(6.0))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(div().text_size(px(18.0)).font_weight(FontWeight::BOLD).child("Export settings"))
-            .child(section("Compatibility"))
-            .child(normalize_row)
-            .child(hint(if o.normalize {
-                "Output is always H.264 video + AAC audio in an .mp4, so it plays everywhere. Recommended."
-            } else {
-                "Keeps the source's own video codec and container. Some players may not open the result."
+            .rounded(px(4.0))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.recent_open {
+                    debug!("recent menu closed (click outside)");
+                    this.recent_open = false;
+                    cx.notify();
+                }
             }))
-            .child(sep())
-            .child(section("Video"))
-            .child(div().flex().gap(px(16.0)).child(label("Resolution")).child(res))
-            .child(div().flex().gap(px(16.0)).child(label("Framerate")).child(fr))
-            .child(div().flex().gap(px(16.0)).child(label("Quality / bitrate")).child(br))
-            .child(hint("Leave on \"Source\" / Automatic for the best quality-to-size match."))
-            .child(sep())
-            .child(
-                div().flex().justify_between()
-                    .child(btn("export_reset", "Reset to defaults", TXT, 34.0).text_size(px(15.0)).on_click(reset))
-                    .child(btn("export_done", "Done", TXT, 34.0).w(px(100.0)).text_size(px(15.0)).font_weight(FontWeight::BOLD)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            debug!("export settings: Done");
-                            this.export_open = false;
-                            cx.notify();
-                        }))),
+            .child(div().px(px(4.0)).text_size(px(11.0)).text_color(c(TXT_DIM)).child("Recent files"));
+        if self.settings.recent.is_empty() {
+            menu = menu.child(div().px(px(4.0)).text_size(px(12.0)).text_color(c(TXT_DIM)).child("Nothing yet"));
+        }
+        for (i, p) in self.settings.recent.iter().enumerate() {
+            let exists = Path::new(p).exists();
+            let path = p.clone();
+            menu = menu.child(
+                div().id(("recent", i)).px(px(6.0)).py(px(4.0)).rounded(px(3.0))
+                    .hover(|s| s.bg(c(BTN_HV))).cursor(CursorStyle::PointingHand)
+                    .flex().flex_col()
+                    .tooltip(tip(p.clone()))
+                    .child(div().text_size(px(12.0)).text_color(c(if exists { TXT } else { TXT_DIM }))
+                        .child(trunc(&file_name(p), 48)))
+                    .child(div().text_size(px(10.0)).text_color(c(TXT_DIM)).child(trunc(
+                        &Path::new(p).parent().map(|d| d.to_string_lossy().to_string()).unwrap_or_default(), 60)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        debug!("recent file clicked: {path}");
+                        this.open_path(path.clone(), window);
+                        cx.notify();
+                    })),
             );
+        }
+        menu
+    }
 
+    fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let right = if self.panel_collapsed { 12.0 } else { PANEL_W + 12.0 };
+        let mut col = div().absolute().right(px(right)).bottom(px(80.0)).w(px(320.0)).flex().flex_col().gap(px(6.0));
+        for (i, t) in self.toasts.iter().enumerate() {
+            let mut toast = div().id(("toast", i)).occlude().p(px(10.0)).rounded(px(4.0))
+                .bg(c(0x222222)).border_l(px(3.0)).border_color(c(if t.ok { C_IN } else { C_OUT }))
+                .flex().flex_col().gap(px(6.0))
+                .text_size(px(12.0))
+                .child(t.msg.clone());
+            if let Some(p) = t.reveal.clone() {
+                toast = toast.child(btn(("toast_show", i), "Show in folder", TXT, 20.0, "Open Explorer with the file selected")
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        debug!("toast reveal {p}");
+                        cx.reveal_path(Path::new(&p));
+                    })));
+            }
+            col = col.child(toast);
+        }
+        col
+    }
+
+    fn render_help(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut list = div().flex().flex_col().gap(px(3.0));
+        for (k, d) in SHORTCUTS {
+            list = list.child(div().flex().gap(px(12.0)).text_size(px(13.0))
+                .child(div().w(px(130.0)).flex_none().font_family(MONO).text_color(c(C_IN)).child(*k))
+                .child(div().child(*d)));
+        }
         div()
-            .id("export_backdrop")
+            .id("help_backdrop")
             .occlude()
             .absolute()
             .size_full()
-            .bg(rgba(0x00000080))
+            .bg(rgba(0x000000a0))
             .flex()
             .items_center()
             .justify_center()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                debug!("export settings closed (backdrop click)");
-                this.export_open = false;
+                debug!("help closed (click)");
+                this.help_open = false;
                 cx.notify();
             }))
-            .child(panel)
+            .child(div().w(px(460.0)).p(px(18.0)).bg(c(BG)).border_1().border_color(c(0x333333)).rounded(px(6.0))
+                .flex().flex_col().gap(px(10.0))
+                .child(div().text_size(px(17.0)).font_weight(FontWeight::BOLD).child("Keyboard shortcuts"))
+                .child(list)
+                .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child("Click a timecode to type an exact time. Click anywhere to close.")))
+    }
+
+    fn render_quit_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("quit_backdrop")
+            .occlude()
+            .absolute()
+            .size_full()
+            .bg(rgba(0x000000b0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().w(px(380.0)).p(px(18.0)).bg(c(BG)).border_1().border_color(c(C_OUT)).rounded(px(6.0))
+                .flex().flex_col().gap(px(12.0))
+                .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).child("An export is still running"))
+                .child(div().text_size(px(13.0)).text_color(c(TXT_DIM)).child("Quitting now cancels it and deletes the unfinished file."))
+                .child(div().flex().justify_end().gap(px(8.0))
+                    .child(btn("quit_keep", "Keep exporting", TXT, 30.0, "Close this and keep the export running  (Esc)")
+                        .on_click(cx.listener(|this, _, _, cx| { debug!("quit: keep exporting"); this.quit_confirm = false; cx.notify(); })))
+                    .child(btn("quit_anyway", "Quit anyway", C_OUT, 30.0, "Cancel the export and close CUTV")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            info!("quit confirmed during export: cancelling and closing");
+                            if let Some(i) = this.active_job { this.cancel_job(i); }
+                            if let Some(j) = this.active_job.and_then(|i| this.jobs.get(i)) {
+                                // The export thread is abandoned; remove what it wrote so far.
+                                let _ = std::fs::remove_file(&j.out_path);
+                            }
+                            this.quit_ok = true;
+                            this.quit_confirm = false;
+                            window.remove_window();
+                            cx.notify();
+                        })))))
     }
 
     fn render_progress(&self) -> impl IntoElement {
@@ -1393,7 +2185,7 @@ impl CutvApp {
         if let Some(ready) = ready {
             row = row.child(
                 div().id("update_btn").h(px(18.0)).px(px(8.0)).flex().items_center().rounded(px(3.0))
-                    .bg(c(0x2e7d32)).hover(|s| s.bg(c(0x388e3c))).cursor(CursorStyle::PointingHand)
+                    .bg(c(C_SEL)).hover(|s| s.bg(c(C_SEL_HV))).cursor(CursorStyle::PointingHand)
                     .text_size(px(11.0)).text_color(c(TXT))
                     .child(format!("Update to v{} & restart", ready.version))
                     .on_click(cx.listener(move |this, _, _, _| {

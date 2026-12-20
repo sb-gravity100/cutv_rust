@@ -15,6 +15,7 @@ mod gif;
 mod player;
 mod probe;
 mod proxy;
+mod settings;
 mod thumbs;
 mod updater;
 mod util;
@@ -108,7 +109,12 @@ fn main() -> Result<()> {
         .map_err(|e| log::warn!("window icon decode failed: {e}"))
         .ok();
     let title = format!("CUTV v{}  —  {filename}", updater::VERSION);
-    let (init_w, init_h) = (dw as f32, dh as f32 + 255.0);
+    // Restore size: the last window size (16c), else the probed display size.
+    let st = settings::load();
+    let (init_w, init_h) = match (st.window_w, st.window_h) {
+        (Some(w), Some(h)) if w >= 360.0 && h >= 280.0 => { debug!("restore size from settings: {w}x{h}"); (w, h) }
+        _ => (dw as f32 + 300.0, dh as f32 + 255.0),
+    };
 
     gpui_platform::application().run(move |cx: &mut App| {
         debug!("gpui app launched");
