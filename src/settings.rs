@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::export::ExportOpts;
 
 pub const RECENT_MAX: usize = 10;
+
+/// Hardware decode preference (18i). Stored only until 18d's player wiring lands.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum HwPref { #[default] Auto, On, Off }
 pub const DEFAULT_TEMPLATE: &str = "{stem}_{kind}_{ts}";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -34,6 +38,20 @@ pub struct Settings {
     pub out_dir: Option<String>,
     /// GIF export settings (Phase 17c).
     pub gif: crate::gif::GifOpts,
+    // ── Preferences modal (18i) ──
+    pub proxy_enabled: bool,
+    /// Proxy height cap: 540 / 720 / 1080.
+    pub proxy_height: u32,
+    /// Filmstrip cache cap in MB: 64 / 128 / 256 / 512.
+    pub filmstrip_mb: u32,
+    pub hw_decode: HwPref,
+    pub open_folder_after_export: bool,
+    pub update_check: bool,
+    /// Keep speed / volume when another file is opened (else reset to 1x / 100%).
+    pub remember_playback: bool,
+    pub confirm_quit: bool,
+    /// Recent files kept: 5 / 10 / 20.
+    pub recent_max: usize,
 }
 
 impl Default for Settings {
@@ -56,6 +74,15 @@ impl Default for Settings {
             name_template: DEFAULT_TEMPLATE.into(),
             out_dir: None,
             gif: crate::gif::GifOpts::default(),
+            proxy_enabled: true,
+            proxy_height: 720,
+            filmstrip_mb: 256,
+            hw_decode: HwPref::Auto,
+            open_folder_after_export: false,
+            update_check: true,
+            remember_playback: true,
+            confirm_quit: true,
+            recent_max: RECENT_MAX,
         }
     }
 }
@@ -76,7 +103,7 @@ impl Settings {
     pub fn push_recent(&mut self, path: &str) {
         self.recent.retain(|p| !p.eq_ignore_ascii_case(path));
         self.recent.insert(0, path.to_string());
-        self.recent.truncate(RECENT_MAX);
+        self.recent.truncate(self.recent_max.max(1));
         debug!("recent files: {} entries", self.recent.len());
     }
 }
