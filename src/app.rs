@@ -29,6 +29,7 @@ use gpui::{
 use log::{debug, info, trace, warn};
 
 use crate::crop::{self, CropRect, Handle as CropHandle, Pt, Rf};
+use crate::filmstrip::Filmstrip;
 use crate::gif::{self, GifOutcome};
 use crate::icons::icon;
 use crate::player::Player;
@@ -65,6 +66,10 @@ const CROP_HANDLE_R: f32 = 14.0;
 const SPEED_MIN: f64 = 0.1;
 const SPEED_MAX: f64 = 10.0;
 const ZOOM_MAX: f64 = 64.0;
+/// Height of the minimap strip above the timeline (18b).
+const MM_H: f32 = 14.0;
+/// Pointer rest time before a cached-frame scrub asks for the exact frame (18a).
+const SCRUB_SETTLE: Duration = Duration::from_millis(80);
 const TOAST_SECS: f64 = 5.0;
 const HELP: &str = "Press ? or F1 for keyboard shortcuts";
 
@@ -75,7 +80,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Shift + ← / →", "Nudge 1 s"),
     ("Ctrl + ← / →", "Nudge 5 s"),
     (", / .", "Previous / next frame (hold to repeat)"),
-    ("I / O", "Set IN / OUT at the playhead"),
+    ("I / O", "Set IN / OUT at the hover line, else the playhead"),
     ("Shift + I / O", "Jump to IN / OUT"),
     ("Backspace", "Clear IN / OUT (whole video)"),
     ("P", "Play IN → OUT once"),
@@ -86,6 +91,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("G", "Export GIF"),
     ("Tab", "Show / hide side panel"),
     ("Ctrl + wheel", "Zoom the timeline (wheel pans when zoomed)"),
+    ("Z / Shift + Z", "Zoom: fit whole video / zoom to IN-OUT"),
     ("Shift + drag", "Keep crop aspect ratio"),
     ("? / F1", "This help"),
     ("Esc", "Close help / menu, cancel typing"),
@@ -101,7 +107,7 @@ fn c(hex: u32) -> Hsla { rgb(hex).into() }
 // ── Types ─────────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum Drag { In, Out, Pos, Crop(CropHandle), Speed, Volume }
+enum Drag { In, Out, Pos, Crop(CropHandle), Speed, Volume, Zoom, Minimap }
 
 enum CutResult { Done(String), Err(String) }
 
@@ -220,6 +226,23 @@ pub struct CutvApp {
     tl_start: f64,
     hover_t:  Option<f64>,
 
+    // Instant filmstrip scrub (18a)
+    filmstrip:   Filmstrip,
+    /// Cached frame shown instead of `video_img` while scrubbing: (slot, image).
+    scrub_img:   Option<(usize, Arc<RenderImage>)>,
+    /// The cached frame is on screen until the exact frame lands.
+    show_scrub:  bool,
+    /// Pointer moved since the last exact seek was issued.
+    scrub_dirty: bool,
+    last_scrub_move: Instant,
+    /// Hover preview image from the filmstrip: (slot, image).
+    hover_img:   Option<(usize, Arc<RenderImage>)>,
+    hover_img_t: f64,
+    /// Minimap drag: offset of the grab point from `tl_start` (18b).
+    mm_grab:     f64,
+    /// Replaced filmstrip images, freed from the atlas on the next tick.
+    stale_imgs:  Vec<Arc<RenderImage>>,
+
     drag: Option<Drag>,
     last_mouse: Pt,
 
@@ -261,6 +284,8 @@ pub struct CutvApp {
     tl_bounds:     Rc<Cell<Rf>>,
     slider_bounds: Rc<Cell<Rf>>,
     vol_bounds:    Rc<Cell<Rf>>,
+    zoom_bounds:   Rc<Cell<Rf>>,
+    mm_bounds:     Rc<Cell<Rf>>,
 
     _frame_loop: Task<()>,
 }
@@ -286,6 +311,7 @@ impl CutvApp {
         player.set_keep_pitch(st.keep_pitch);
         if (st.speed - 1.0).abs() > 1e-6 { player.set_speed(st.speed); }
         let pending_proxy = spawn_proxy(path.clone(), waker.clone());
+        let filmstrip = Filmstrip::spawn(path.clone(), duration, src_w, src_h, fps, waker.clone());
         let update = updater::spawn_check(waker.clone());
 
         let focus = cx.focus_handle();
@@ -340,6 +366,15 @@ impl CutvApp {
             tl_zoom: 1.0,
             tl_start: 0.0,
             hover_t: None,
+            filmstrip,
+            scrub_img: None,
+            show_scrub: false,
+            scrub_dirty: false,
+            last_scrub_move: Instant::now(),
+            hover_img: None,
+            hover_img_t: 0.0,
+            mm_grab: 0.0,
+            stale_imgs: Vec::new(),
             drag: None,
             last_mouse: Pt { x: 0.0, y: 0.0 },
             crop_mode: false,
@@ -373,6 +408,8 @@ impl CutvApp {
             tl_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             slider_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             vol_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
+            zoom_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
+            mm_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             _frame_loop: frame_loop,
         }
     }
@@ -443,6 +480,7 @@ impl CutvApp {
                 if was_playing { new_player.play(); }
                 self.player = new_player;
                 self.status = "Scrub proxy ready — seeking is now fast".into();
+                self.filmstrip.set_proxy(proxy_path.to_string_lossy().to_string());
                 self.proxy_active = Some(proxy_path);
                 changed = true;
             }
@@ -458,6 +496,10 @@ impl CutvApp {
                 }
                 self.video_dims = (w, h);
             }
+            if self.show_scrub && !self.scrub_dirty && !self.player.is_seeking() {
+                trace!("scrub: exact frame landed, hiding cached frame");
+                self.show_scrub = false;
+            }
             trace!("frame upload: {w}x{h} convert+wrap {:?}", tc.elapsed());
             self.frames_this_sec += 1;
             changed = true;
@@ -466,6 +508,8 @@ impl CutvApp {
         if win >= 1.0 {
             self.measured_fps = self.frames_this_sec as f32 / win as f32;
             debug!("measured_fps={:.1}  paused={}", self.measured_fps, self.player.paused);
+            let (f, n, bytes, refined) = self.filmstrip.stats();
+            trace!("filmstrip: {f}/{n} cached ({refined} from proxy), {:.1} MB, every {:.2}s", bytes as f64 / 1048576.0, self.filmstrip.spacing());
             self.frames_this_sec = 0;
             self.fps_window_start = Instant::now();
             changed = true;
@@ -478,6 +522,26 @@ impl CutvApp {
             self.duration = self.player.duration;
             changed = true;
         }
+
+        // ── Filmstrip scrub settle (18a) ──────────────────────────────────────
+        if self.drag == Some(Drag::Pos) && self.scrub_dirty && self.last_scrub_move.elapsed() >= SCRUB_SETTLE {
+            debug!("scrub: pointer paused, exact seek {:.3}", self.cur_t);
+            self.scrub_dirty = false;
+            let t = self.cur_t;
+            self.player.seek(t);
+        }
+        self.filmstrip.set_focus(self.hover_t.unwrap_or(self.cur_t));
+        if let (Some(ht), None) = (self.hover_t, self.drag)
+            && let Some((slot, f)) = self.filmstrip.nearest(ht)
+            && self.hover_img.as_ref().is_none_or(|(s, _)| *s != slot)
+            && let Some(img) = bgra_image(f.bgra.clone(), f.w, f.h) {
+            trace!("hover preview: filmstrip slot {slot}");
+            self.hover_img_t = f.t;
+            if let Some((_, old)) = self.hover_img.replace((slot, img)) { self.stale_imgs.push(old); }
+            changed = true;
+        }
+        if !self.show_scrub && let Some((_, old)) = self.scrub_img.take() { self.stale_imgs.push(old); }
+        for old in self.stale_imgs.drain(..) { cx.drop_image(old, Some(window)); }
 
         // ── Range playback / loop (16e) ───────────────────────────────────────
         if !self.player.paused && (self.loop_range || self.play_range)
@@ -647,14 +711,22 @@ impl CutvApp {
         }
     }
 
+    /// Where I / O apply: the hover line if any (18f), else the playhead.
+    fn mark_t(&self) -> f64 {
+        match self.hover_t {
+            Some(h) => { debug!("I/O at hover line {h:.3}"); h }
+            None => { debug!("I/O at playhead {:.3}", self.cur_t); self.cur_t }
+        }
+    }
+
     fn set_in(&mut self) {
-        self.in_t = self.cur_t.clamp(0.0, self.out_t);
+        self.in_t = self.mark_t().clamp(0.0, self.out_t);
         debug!("IN = {:.3}", self.in_t);
         self.status = format!("IN  =  {}", fmt_tc(self.in_t));
     }
 
     fn set_out(&mut self) {
-        self.out_t = self.cur_t.clamp(self.in_t, self.duration);
+        self.out_t = self.mark_t().clamp(self.in_t, self.duration);
         debug!("OUT = {:.3}", self.out_t);
         self.status = format!("OUT  =  {}", fmt_tc(self.out_t));
     }
@@ -811,6 +883,11 @@ impl CutvApp {
         self.configure_player(&mut player);
         self.player = player;
         self.pending_proxy = spawn_proxy(path.clone(), self.waker.clone());
+        self.filmstrip = Filmstrip::spawn(path.clone(), info.duration, info.width, info.height, info.fps, self.waker.clone());
+        if let Some((_, i)) = self.scrub_img.take() { self.stale_imgs.push(i); }
+        if let Some((_, i)) = self.hover_img.take() { self.stale_imgs.push(i); }
+        self.show_scrub = false;
+        self.scrub_dirty = false;
 
         window.set_window_title(&format!("CUTV v{}  —  {}", updater::VERSION, file_name(&path)));
         self.settings.push_recent(&path);
@@ -1202,6 +1279,8 @@ impl CutvApp {
             "enter"  => self.do_cut(),
             "g"      => self.do_gif(),
             "tab"    => self.toggle_panel(),
+            "z" if m.shift => self.zoom_in_out(),
+            "z"      => self.zoom_fit(),
             "escape" => { self.recent_open = false; }
             _ => return,
         }
@@ -1285,7 +1364,17 @@ impl CutvApp {
             Some(Drag::Out) => { self.out_t = t.clamp(self.in_t, self.duration); }
             Some(Drag::Pos) => {
                 self.cur_t = t;
-                if force_seek || !self.player.is_seeking() {
+                // 18a: show the nearest cached frame now, seek exactly once the pointer rests.
+                if !force_seek && let Some((slot, f)) = self.filmstrip.nearest(t) {
+                    if self.scrub_img.as_ref().is_none_or(|(s, _)| *s != slot)
+                        && let Some(img) = bgra_image(f.bgra.clone(), f.w, f.h) {
+                        trace!("scrub: cached slot {slot} (t={:.3}) for {t:.3}", f.t);
+                        if let Some((_, old)) = self.scrub_img.replace((slot, img)) { self.stale_imgs.push(old); }
+                    }
+                    self.show_scrub = true;
+                    self.scrub_dirty = true;
+                    self.last_scrub_move = Instant::now();
+                } else if force_seek || !self.player.is_seeking() {
                     self.player.seek(t);
                 } else {
                     trace!("scrub seek skipped: previous seek still in flight");
@@ -1324,6 +1413,67 @@ impl CutvApp {
         self.set_volume(frac);
     }
 
+    // ── Zoom UX (18b) ─────────────────────────────────────────────────────────
+
+    /// Zooms to `z`, keeping the view centre (or the playhead, if visible) in place.
+    fn set_zoom(&mut self, z: f64) {
+        let vd = self.view_dur();
+        let anchor = if self.cur_t >= self.tl_start && self.cur_t <= self.tl_start + vd { self.cur_t } else { self.tl_start + vd / 2.0 };
+        let frac = (anchor - self.tl_start) / vd;
+        self.tl_zoom = z.clamp(1.0, ZOOM_MAX);
+        self.tl_start = anchor - frac * self.view_dur();
+        self.clamp_view();
+        debug!("zoom -> x{:.2} start={:.3}", self.tl_zoom, self.tl_start);
+    }
+
+    fn zoom_step(&mut self, factor: f64) { let z = self.tl_zoom * factor; self.set_zoom(z); }
+
+    fn zoom_fit(&mut self) {
+        debug!("zoom: fit");
+        self.tl_zoom = 1.0;
+        self.tl_start = 0.0;
+    }
+
+    fn zoom_in_out(&mut self) {
+        let span = self.out_t - self.in_t;
+        if span <= 1e-6 || span >= self.duration * 0.999 {
+            debug!("zoom to IN-OUT: range is empty or whole video -> fit");
+            self.zoom_fit();
+            return;
+        }
+        self.tl_zoom = (self.duration / (span * 1.1)).clamp(1.0, ZOOM_MAX);
+        self.tl_start = self.in_t - (self.view_dur() - span) / 2.0;
+        self.clamp_view();
+        debug!("zoom to IN-OUT -> x{:.2} start={:.3}", self.tl_zoom, self.tl_start);
+    }
+
+    fn zoom_from_slider(&mut self, p: Pt) {
+        let b = self.zoom_bounds.get();
+        let frac = ((p.x - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
+        self.set_zoom(ZOOM_MAX.powf(frac));
+    }
+
+    fn minimap_t(&self, p: Pt) -> f64 {
+        let b = self.mm_bounds.get();
+        (((p.x - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64) * self.duration
+    }
+
+    /// Press on the minimap: grab the view box, or centre it on the click.
+    fn minimap_down(&mut self, p: Pt) {
+        let t = self.minimap_t(p);
+        let vd = self.view_dur();
+        self.mm_grab = if t >= self.tl_start && t <= self.tl_start + vd { t - self.tl_start } else { vd / 2.0 };
+        debug!("minimap press t={t:.3} grab={:.3}", self.mm_grab);
+        self.drag = Some(Drag::Minimap);
+        self.minimap_drag(p);
+    }
+
+    fn minimap_drag(&mut self, p: Pt) {
+        self.tl_start = self.minimap_t(p) - self.mm_grab;
+        self.clamp_view();
+        trace!("minimap pan -> start={:.3}", self.tl_start);
+    }
+
     fn global_mouse_move(&mut self, ev: &MouseMoveEvent, cx: &mut Context<Self>) {
         let p = pt(ev.position);
         match self.drag {
@@ -1351,6 +1501,8 @@ impl CutvApp {
             }
             Some(Drag::Speed) => { self.speed_from_slider(p); cx.notify(); }
             Some(Drag::Volume) => { self.volume_from_slider(p); cx.notify(); }
+            Some(Drag::Zoom) => { self.zoom_from_slider(p); cx.notify(); }
+            Some(Drag::Minimap) => { self.minimap_drag(p); cx.notify(); }
             None => {
                 if self.crop_mode {
                     let hover = self.crop_rect.and_then(|r| {
@@ -1365,7 +1517,9 @@ impl CutvApp {
                 }
                 // 16j: hover preview over the timeline.
                 let b = self.tl_bounds.get();
-                let hover_t = b.contains(p).then(|| self.timeline_t(p));
+                let mb = self.mm_bounds.get();
+                let hover_t = if b.contains(p) { Some(self.timeline_t(p)) }
+                    else if mb.contains(p) { Some(self.minimap_t(p)) } else { None };
                 if hover_t != self.hover_t {
                     trace!("timeline hover -> {hover_t:?}");
                     self.hover_t = hover_t;
@@ -1384,6 +1538,7 @@ impl CutvApp {
             debug!("drag end: {d:?}");
             if d == Drag::Pos {
                 // Land exactly on the intended frame once the scrub ends.
+                self.scrub_dirty = false;
                 self.seek(self.cur_t);
             }
             cx.notify();
@@ -1452,12 +1607,13 @@ impl Render for CutvApp {
             .h_full()
             .flex()
             .flex_col()
+            .child(self.render_transport(cx))
+            .child(hsep())
             .child(self.render_video(cx))
-            .child(self.render_timeline(cx))
             .child(hsep())
             .child(self.render_timecodes(cx))
-            .child(hsep())
-            .child(self.render_transport(cx));
+            .child(self.render_minimap(cx))
+            .child(self.render_timeline(cx));
 
         let mut main_row = div().flex_1().min_h(px(100.0)).w_full().flex().flex_row().child(left);
         if !self.panel_collapsed {
@@ -1642,7 +1798,7 @@ impl CutvApp {
 
     fn render_video(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.video_bounds.clone();
-        let img = self.video_img.clone();
+        let img = if self.show_scrub { self.scrub_img.as_ref().map(|(_, i)| i.clone()).or(self.video_img.clone()) } else { self.video_img.clone() };
         let (src_w, src_h) = (self.src_w, self.src_h);
         let crop = if self.crop_mode { self.crop_rect } else { None };
         let active = if let Some(Drag::Crop(h)) = self.drag { Some(h) } else { self.crop_hover };
@@ -1697,9 +1853,15 @@ impl CutvApp {
         // of the video area right above the timeline.
         if let Some(ht) = self.hover_t
             && self.drag.is_none() {
-            let near = self.thumbs.iter()
-                .min_by(|a, b| (a.0 - ht).abs().total_cmp(&(b.0 - ht).abs()))
-                .map(|(_, i)| i.clone());
+            // 18g: the filmstrip frame wins whenever it is closer in time than the nearest strip thumb.
+            let thumb = self.thumbs.iter().min_by(|a, b| (a.0 - ht).abs().total_cmp(&(b.0 - ht).abs()));
+            let fs = self.hover_img.as_ref().map(|(_, i)| (self.hover_img_t, i));
+            let near = match (fs, thumb) {
+                (Some((ft, fi)), Some((tt, ti))) => Some(if (ft - ht).abs() <= (tt - ht).abs() { fi.clone() } else { ti.clone() }),
+                (Some((_, fi)), None) => Some(fi.clone()),
+                (None, Some((_, ti))) => Some(ti.clone()),
+                (None, None) => None,
+            };
             let vb = self.video_bounds.get();
             let tb = self.tl_bounds.get();
             let aspect = self.src_w as f32 / self.src_h.max(1) as f32;
@@ -1788,6 +1950,64 @@ impl CutvApp {
             .child(paint)
     }
 
+    /// Full-duration overview above the timeline (18b): IN-OUT range,
+    /// playhead and the visible window as a draggable box.
+    fn render_minimap(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds_cell = self.mm_bounds.clone();
+        let (dur, in_t, out_t, pos, start, vd) = (self.duration.max(1e-6), self.in_t, self.out_t, self.cur_t, self.tl_start, self.view_dur());
+        let hover = self.hover_t;
+        let zoomed = self.tl_zoom > 1.0;
+        let paint = canvas(
+            move |b: Bounds<Pixels>, _, _| { bounds_cell.set(Rf::from_bounds(b)); },
+            move |b, _, window, _| {
+                let r = Rf::from_bounds(b);
+                let tx = |t: f64| r.x + (t / dur) as f32 * r.w;
+                window.paint_quad(fill(b, c(BG_DRK)));
+                let (ix, ox) = (tx(in_t), tx(out_t));
+                window.paint_quad(fill(Rf { x: ix, y: r.y + 4.0, w: (ox - ix).max(1.0), h: r.h - 8.0 }.to_bounds(), c(C_SEL)));
+                window.paint_quad(fill(Rf { x: ix - 1.0, y: r.y, w: 2.0, h: r.h }.to_bounds(), c(C_IN)));
+                window.paint_quad(fill(Rf { x: ox - 1.0, y: r.y, w: 2.0, h: r.h }.to_bounds(), c(C_OUT)));
+                if zoomed {
+                    let vr = Rf { x: tx(start), y: r.y + 1.0, w: ((vd / dur) as f32 * r.w).max(4.0), h: r.h - 2.0 };
+                    window.paint_quad(gpui::quad(vr.to_bounds(), px(2.0), rgba(0xffffff22), px(1.0), rgba(0xffffffb0), gpui::BorderStyle::Solid));
+                }
+                if let Some(h) = hover {
+                    window.paint_quad(fill(Rf { x: tx(h) - 0.5, y: r.y, w: 1.0, h: r.h }.to_bounds(), rgba(0xffffff60)));
+                }
+                window.paint_quad(fill(Rf { x: tx(pos) - 0.5, y: r.y, w: 1.0, h: r.h }.to_bounds(), gpui::white()));
+            },
+        ).size_full();
+        div().id("minimap").flex_none().h(px(MM_H)).w_full().cursor(CursorStyle::PointingHand)
+            .tooltip(tip("Overview: drag the box to move the zoomed view"))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                this.minimap_down(pt(ev.position));
+                cx.notify();
+            }))
+            .child(paint)
+    }
+
+    /// Zoom out / slider / zoom in / Fit / IN-OUT controls (18b).
+    fn render_zoom(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let frac = (self.tl_zoom.ln() / ZOOM_MAX.ln()).clamp(0.0, 1.0) as f32;
+        div().flex().items_center().gap(px(4.0)).font_family(UI_FONT)
+            .child(ibtn("z_out", "minus", "", TXT, 22.0, "Zoom out  (Ctrl + wheel)").px(px(5.0))
+                .on_click(cx.listener(|this, _, _, cx| { this.zoom_step(0.5); cx.notify(); })))
+            .child(div().id("z_slider").w(px(80.0)).h(px(22.0)).cursor(CursorStyle::PointingHand)
+                .tooltip(tip(format!("Timeline zoom  x{:.1}", self.tl_zoom)))
+                .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    this.drag = Some(Drag::Zoom);
+                    this.zoom_from_slider(pt(ev.position));
+                    cx.notify();
+                }))
+                .child(slider(self.zoom_bounds.clone(), frac)))
+            .child(ibtn("z_in", "plus", "", TXT, 22.0, "Zoom in  (Ctrl + wheel)").px(px(5.0))
+                .on_click(cx.listener(|this, _, _, cx| { this.zoom_step(2.0); cx.notify(); })))
+            .child(ibtn("z_fit", "zoom-fit", "", TXT, 22.0, "Fit whole video  (Z)").px(px(5.0))
+                .on_click(cx.listener(|this, _, _, cx| { this.zoom_fit(); cx.notify(); })))
+            .child(ibtn("z_range", "zoom-range", "", TXT, 22.0, "Zoom to IN-OUT  (Shift + Z)").px(px(5.0))
+                .on_click(cx.listener(|this, _, _, cx| { this.zoom_in_out(); cx.notify(); })))
+    }
+
     fn render_timecodes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let zoom = if self.tl_zoom > 1.0 { format!("zoom ×{:.1}", self.tl_zoom) } else { String::new() };
         div()
@@ -1802,7 +2022,9 @@ impl CutvApp {
             .child(div().flex().items_center().gap(px(4.0))
                 .child(div().text_size(px(11.0)).text_color(c(C_IN)).child("IN"))
                 .child(self.field("tc_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx)))
-            .child(self.field("tc_cur", EditTarget::Cur, fmt_tc(self.cur_t), TXT, 104.0, cx))
+            .child(div().flex().items_center().gap(px(10.0))
+                .child(self.field("tc_cur", EditTarget::Cur, fmt_tc(self.cur_t), TXT, 104.0, cx))
+                .child(self.render_zoom(cx)))
             .child(div().flex().items_center().gap(px(4.0))
                 .child(div().text_size(px(10.0)).text_color(c(TXT_DIM)).child(zoom))
                 .child(div().text_size(px(11.0)).text_color(c(C_OUT)).child("OUT"))
@@ -1932,12 +2154,12 @@ impl CutvApp {
             .child(row()
                 .child(div().w(px(30.0)).text_size(px(12.0)).text_color(c(C_IN)).child("IN"))
                 .child(self.field("p_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx))
-                .child(btn("p_set_in", "Set", C_IN, 22.0, "Set IN at the playhead  (I)").on_click(cx.listener(|this, _, _, cx| { this.set_in(); cx.notify(); })))
+                .child(btn("p_set_in", "Set", C_IN, 22.0, "Set IN at the playhead  (I: at the hover line, else the playhead)").on_click(cx.listener(|this, _, _, cx| { this.set_in(); cx.notify(); })))
                 .child(btn("p_jump_in", "Go", TXT, 22.0, "Jump to IN  (Shift+I)").on_click(cx.listener(|this, _, _, cx| { this.jump_in(); cx.notify(); }))))
             .child(row()
                 .child(div().w(px(30.0)).text_size(px(12.0)).text_color(c(C_OUT)).child("OUT"))
                 .child(self.field("p_out", EditTarget::Out, fmt_tc(self.out_t), C_OUT, 100.0, cx))
-                .child(btn("p_set_out", "Set", C_OUT, 22.0, "Set OUT at the playhead  (O)").on_click(cx.listener(|this, _, _, cx| { this.set_out(); cx.notify(); })))
+                .child(btn("p_set_out", "Set", C_OUT, 22.0, "Set OUT at the playhead  (O: at the hover line, else the playhead)").on_click(cx.listener(|this, _, _, cx| { this.set_out(); cx.notify(); })))
                 .child(btn("p_jump_out", "Go", TXT, 22.0, "Jump to OUT  (Shift+O)").on_click(cx.listener(|this, _, _, cx| { this.jump_out(); cx.notify(); }))))
             .child(div().text_size(px(12.0)).text_color(c(TXT_DIM)).child(format!("Length  {}", fmt_tc(len))))
             .child(row()
