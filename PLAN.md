@@ -190,6 +190,36 @@ Tried and rejected (ffmpeg CLI on the same file): CPU decode alone is 7.1 s; `-h
 - **18h.** Left column: controls, video, timecodes + zoom, minimap, timeline. Status bar removed; status text shows in the video overlay bar and fades after 4 s (8 s and red for messages containing error/fail/cannot). Update button: top-right of the video. Export progress bar unchanged at the bottom.
 - **18i.** Preferences modal (gear after Open): proxy on/off, proxy height 540/720/1080 (`proxy::set_max_height`, name `cutv_proxy_v3_<h>p_<key>.mp4`), clear proxy cache, filmstrip memory, hardware decode (stored only until 18d), output folder + template (moved from the side panel), open folder after export, update check, remember speed/volume, confirm quit, recent count + clear.
 
+## Long files and 4K sources (Phase 18c/18d/18e, 2026-12-21)
+
+Generated clips (ffmpeg `testsrc2` + sine, NVENC, GOP 250): 2 h 1080p30 H.264 at 2 Mb/s, 2 min 4K30 H.264 and 2 min 4K30 HEVC at 40 Mb/s. Measured with `proxy_bench` and `player_check` (RTX 3050, 12 threads). Clips deleted afterwards.
+
+**18c segmented proxy.** The proxy is written as segment files `cutv_proxy_v4_<h>p_<key>_a<attempt>_sNNNN.mp4`: segment 0 ends at the first proxy keyframe at or after 10 s, later ones every 60 s (one encoder, GOP 8, no B-frames, cut at keyframes; each segment's timestamps start at 0 and its source start is kept in `ProxyState`). A finished build writes `cutv_proxy_v4_<h>p_<key>.txt` (start, end, file per segment + `done`) and is reused from that; a partial build is rebuilt. `Player::with_proxy` opens the source and switches input per seek: inside a built segment it reads that segment, elsewhere the source; playback crossing a segment end continues in the next segment, or on the source (seek + drop frames before the boundary) if it is not built yet. app.rs swaps to `with_proxy` when the first segment lands; filmstrip pass 1 refines only slots whose segment is built. Cleanup still sweeps `cutv_proxy_*`.
+
+| 2 h 1080p H.264 | before (single file) | after (segments) |
+|---|---|---|
+| first scrubbable proxy | 522 s (whole file) | 0.69–0.72 s (segment 0) |
+| total proxy build | 522 s (414 fps) | 316 s (683 fps), 121 segments |
+| seek on source before proxy, p50 / max | 117 / 190 ms | same path (source) |
+| drag on source | 9.0 landed seeks/s | same |
+| thumbnail strip (24) | 0.16 s | 0.17 s (lazy grabs stay fast; no change needed) |
+
+Segment sanity (`player_check --seg` / `--proxy`): seeks to 1.0, 5.033, 9.9 land on exact frames in segment 0 (1280x720), 10.5 and 6480 on the source (1920x1080) while unbuilt; on a finished 4K proxy, seeks into segments 1/2 and ±1/+5 steps land exactly on the frame grid (60.0333, 60.0667, ...), and play from 8 s across the 10 s boundary advances 4.0 s in 4 s.
+
+**18d hardware decode.** `proxy::open_video_decoder` tries FFmpeg's `hevc_cuvid`/`av1_cuvid`/`vp9_cuvid`/`h264_cuvid` with the `resize` option (GPU-side scaling to the proxy size, or to the 1920x1080 preview cap for live playback); frames arrive as NV12 in system memory, so no hw_frames_ctx FFI (the Approach 3 freeze) is involved. Init failure falls back to the threaded CPU decoder; a failed proxy attempt retries CPU decode + NVENC, then libx264. Preferences `hw_decode`: Auto = HEVC/AV1/VP9 only, On = every cuvid codec, Off = CPU.
+
+| 4K source | CPU decode | NVDEC (cuvid resize) |
+|---|---|---|
+| HEVC proxy build | 19.9 s (181 fps; old build 20.3 s) | 10.2 s (353 fps), first segment 1.1 s |
+| HEVC source random seek mean / p50 | 714 / 720 ms (old build 979 / 920) | 367 / 376 ms |
+| HEVC source +1 step | 457 ms | 215 ms |
+| HEVC source 4x / 8x advance in 3 s | 12.0 / 6.2 s | 8.8 / 9.3 s |
+| H.264 proxy build | 20.6 s (old build 32.8 s) | 20.5 s — no gain |
+| H.264 source random seek mean | 789 ms | 742 ms |
+| H.264 source 4x advance in 3 s | 11.9 s | 8.6 s — worse |
+
+H.264 therefore stays on the CPU in Auto at every size (1080p: 17e, cuvid ~2x slower). On the finished 4K HEVC proxy: random seek 27 ms mean, drag 54.7 landed seeks/s, step 13 ms, 4x/8x advance 12.0/23.9 s.
+
 ## Size estimates (Phase 17d)
 
 Shown under the CUT and GIF buttons together, recomputed every render (IN/OUT, crop, speed, export/GIF settings).
