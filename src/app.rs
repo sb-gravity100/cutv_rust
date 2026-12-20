@@ -264,6 +264,9 @@ pub struct CutvApp {
     folded: Vec<String>,
     help_open: bool,
     recent_open: bool,
+    /// Preferences modal (18i) and its tab: 0 playback/proxy, 1 output, 2 app.
+    prefs_open: bool,
+    prefs_tab:  u8,
     quit_confirm: bool,
     quit_ok: bool,
 
@@ -316,9 +319,10 @@ impl CutvApp {
         player.set_volume(st.volume);
         player.set_keep_pitch(st.keep_pitch);
         if (st.speed - 1.0).abs() > 1e-6 { player.set_speed(st.speed); }
-        let pending_proxy = spawn_proxy(path.clone(), waker.clone());
-        let filmstrip = Filmstrip::spawn(path.clone(), duration, src_w, src_h, fps, waker.clone());
-        let update = updater::spawn_check(waker.clone());
+        crate::proxy::set_max_height(st.proxy_height);
+        let pending_proxy = start_proxy(&st, &path, &waker);
+        let filmstrip = Filmstrip::spawn(path.clone(), duration, src_w, src_h, fps, fs_cap(&st), waker.clone());
+        let update = updater::spawn_check(waker.clone(), st.update_check);
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -394,6 +398,8 @@ impl CutvApp {
             edit: None,
             help_open: false,
             recent_open: false,
+            prefs_open: false,
+            prefs_tab: 0,
             quit_confirm: false,
             quit_ok: false,
             status: HELP.into(),
@@ -448,7 +454,7 @@ impl CutvApp {
         self.settings.window_h = Some(size.height.as_f32());
         debug!("window close requested (exporting={}, quit_ok={})", self.exporting, self.quit_ok);
         self.save_settings();
-        if self.exporting && !self.quit_ok {
+        if self.exporting && !self.quit_ok && self.settings.confirm_quit {
             info!("close blocked: export running, asking for confirmation");
             self.quit_confirm = true;
             cx.notify();
@@ -654,6 +660,12 @@ impl CutvApp {
                 info!("export finished: {name}");
                 self.status = format!("Saved: {name}");
                 let reveal = j.map(|j| { j.state = JobState::Done; j.out_path.clone() });
+                if self.settings.open_folder_after_export && let Some(p) = &reveal {
+                    debug!("open folder after export: {p}");
+                    if let Err(e) = std::process::Command::new("explorer").arg(format!("/select,{p}")).spawn() {
+                        warn!("open folder after export failed: {e}");
+                    }
+                }
                 self.toasts.push(Toast { msg: format!("Saved {name}"), ok: true, at: Instant::now(), reveal });
             }
             (Err(msg), j) => {
@@ -899,8 +911,13 @@ impl CutvApp {
         let mut player = Player::new(&path, info.duration, info.fps);
         self.configure_player(&mut player);
         self.player = player;
-        self.pending_proxy = spawn_proxy(path.clone(), self.waker.clone());
-        self.filmstrip = Filmstrip::spawn(path.clone(), info.duration, info.width, info.height, info.fps, self.waker.clone());
+        self.pending_proxy = start_proxy(&self.settings, &path, &self.waker);
+        self.filmstrip = Filmstrip::spawn(path.clone(), info.duration, info.width, info.height, info.fps, fs_cap(&self.settings), self.waker.clone());
+        if !self.settings.remember_playback {
+            debug!("remember_playback off: speed 1x, volume 100%");
+            self.set_speed(1.0);
+            self.set_volume(1.0);
+        }
         if let Some((_, i)) = self.scrub_img.take() { self.stale_imgs.push(i); }
         if let Some((_, i)) = self.hover_img.take() { self.stale_imgs.push(i); }
         self.show_scrub = false;
@@ -1258,6 +1275,10 @@ impl CutvApp {
         let is_help = key == "f1" || key == "?" || ks.key_char.as_deref() == Some("?");
         if self.quit_confirm {
             if key == "escape" { debug!("quit confirm dismissed"); self.quit_confirm = false; cx.notify(); }
+            return;
+        }
+        if self.prefs_open {
+            if key == "escape" { debug!("preferences closed via Esc"); self.prefs_open = false; cx.notify(); }
             return;
         }
         if self.help_open {
@@ -1666,6 +1687,7 @@ impl Render for CutvApp {
         if self.recent_open { root = root.child(self.render_recent_menu(cx)); }
         if !self.toasts.is_empty() { root = root.child(self.render_toasts(cx)); }
         if self.help_open { root = root.child(self.render_help(cx)); }
+        if self.prefs_open { root = root.child(self.render_prefs(cx)); }
         if self.quit_confirm { root = root.child(self.render_quit_confirm(cx)); }
         if self.file_hover {
             root = root.child(
@@ -1679,6 +1701,23 @@ impl Render for CutvApp {
         }
         root
     }
+}
+
+/// Starts the scrub proxy unless Preferences turned it off (18i).
+fn start_proxy(st: &Settings, path: &str, waker: &Waker) -> Arc<Mutex<Option<PathBuf>>> {
+    if st.proxy_enabled { spawn_proxy(path.to_string(), waker.clone()) } else {
+        info!("scrub proxy disabled in Preferences");
+        Arc::new(Mutex::new(None))
+    }
+}
+
+fn fs_cap(st: &Settings) -> usize { st.filmstrip_mb.clamp(16, 4096) as usize * 1024 * 1024 }
+
+/// Total size of cutv_proxy_* files in the temp dir.
+fn proxy_cache_bytes() -> u64 {
+    std::fs::read_dir(std::env::temp_dir()).map(|rd| rd.flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("cutv_proxy_"))
+        .filter_map(|e| e.metadata().ok()).map(|m| m.len()).sum()).unwrap_or(0)
 }
 
 fn hsep() -> Div { div().h(px(1.0)).w_full().flex_none().bg(c(SEP_CLR)) }
@@ -2063,10 +2102,19 @@ impl CutvApp {
                 .on_click(cx.listener(|this, _, window, cx| { debug!("Open clicked"); this.open_video(window); cx.notify(); })))
             .child(ibtn("t_recent", "chevron-down", "", TXT, 32.0, "Recent files").px(px(6.0))
                 .on_click(cx.listener(|this, _, _, cx| {
+                    this.prefs_open = false;
                     this.recent_open = !this.recent_open;
                     debug!("recent menu -> {}", this.recent_open);
                     cx.notify();
                 })));
+
+        let open = open.child(ibtn("t_prefs", "settings", "", TXT, 32.0, "Preferences").px(px(8.0)).ml(px(4.0))
+            .on_click(cx.listener(|this, _, _, cx| {
+                debug!("preferences opened");
+                this.recent_open = false;
+                this.prefs_open = true;
+                cx.notify();
+            })));
 
         let center = div().flex().items_center().gap(px(4.0))
             .child(ibtn("t_start", "skip-start", "", TXT, 32.0, "Go to start").on_click(cx.listener(|this, _, _, cx| {
@@ -2296,8 +2344,24 @@ impl CutvApp {
             .child(label("Resolution")).child(res)
             .child(label("Framerate")).child(fr)
             .child(label("Bitrate")).child(br)
+            .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child(format!("Saving to: {folder}  (Preferences)")))
+            .child(div().text_size(px(12.0)).text_color(c(TXT)).child(est))
+            .child(row()
+                .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
+                    .on_click(set(Box::new(|o| *o = Default::default())))))
+            .child({ let b = self.render_gif_opts(cx).into_any_element(); self.foldable("GIF", b, cx) })
+    }
+
+    /// Output folder picker + name template (moved from the side panel into Preferences, 18i).
+    fn render_output_prefs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = |t: &'static str| div().text_size(px(12.0)).text_color(c(TXT_DIM)).child(t);
+        let folder = match &self.settings.out_dir {
+            Some(d) => trunc(&file_name(d), 30),
+            None => "Next to source".into(),
+        };
+        div().flex().flex_col().gap(px(6.0))
             .child(label("File name  ({stem} {kind} {ts} {in} {out})"))
-            .child(self.field("tpl", EditTarget::Template, self.settings.name_template.clone(), TXT, PANEL_W - 24.0, cx))
+            .child(self.field("tpl", EditTarget::Template, self.settings.name_template.clone(), TXT, 380.0, cx))
             .child(row()
                 .child(div().text_size(px(12.0)).text_color(c(TXT_DIM)).child("Folder"))
                 .child(btn("out_dir", folder, TXT, 22.0, "Choose the output folder").on_click(cx.listener(|this, _, _, cx| {
@@ -2318,11 +2382,13 @@ impl CutvApp {
                     this.mark_settings();
                     cx.notify();
                 }))))
-            .child(div().text_size(px(12.0)).text_color(c(TXT)).child(est))
-            .child(row()
-                .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
-                    .on_click(set(Box::new(|o| *o = Default::default())))))
-            .child({ let b = self.render_gif_opts(cx).into_any_element(); self.foldable("GIF", b, cx) })
+            .child(checkbox("p_openfolder", "Open folder after export", self.settings.open_folder_after_export,
+                    "Show the exported file in Explorer when an export finishes")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings.open_folder_after_export = !this.settings.open_folder_after_export;
+                    debug!("pref open_folder_after_export -> {}", this.settings.open_folder_after_export);
+                    this.mark_settings(); cx.notify();
+                })))
     }
 
     /// GIF settings (Phase 17c): width, fps, gifski quality, fast mode, loop.
@@ -2414,7 +2480,7 @@ impl CutvApp {
             .occlude()
             .absolute()
             .left(px(8.0))
-            .bottom(px(70.0))
+            .top(px(44.0)) // under the controls row, which is on top since 18h
             .w(px(360.0))
             .p(px(6.0))
             .flex()
@@ -2504,6 +2570,130 @@ impl CutvApp {
                 .child(div().text_size(px(17.0)).font_weight(FontWeight::BOLD).child("Keyboard shortcuts"))
                 .child(list)
                 .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child("Click a timecode to type an exact time. Click anywhere to close.")))
+    }
+
+    /// Preferences modal (18i): Playback & proxy / Output / App tabs.
+    fn render_prefs(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let st = &self.settings;
+        let label = |t: &'static str| div().text_size(px(12.0)).text_color(c(TXT_DIM)).mt(px(4.0)).child(t);
+        let tab = |i: u8, name: &'static str, sel: bool| chip(("p_tab", i as usize), name, sel)
+            .on_click(cx.listener(move |this, _, _, cx| { debug!("prefs tab -> {i}"); this.prefs_tab = i; cx.notify(); }));
+        let tabs = row().child(tab(0, "Playback & proxy", self.prefs_tab == 0))
+            .child(tab(1, "Output", self.prefs_tab == 1)).child(tab(2, "App", self.prefs_tab == 2));
+
+        let body: AnyElement = match self.prefs_tab {
+            0 => {
+                let mut res = row();
+                for h in [540u32, 720, 1080] {
+                    res = res.child(chip(("p_ph", h as usize), format!("{h}p"), st.proxy_height == h)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            info!("pref proxy_height -> {h} (applies to the next opened file)");
+                            this.settings.proxy_height = h;
+                            crate::proxy::set_max_height(h);
+                            this.mark_settings(); cx.notify();
+                        })));
+                }
+                let mut mem = row();
+                for mb in [64u32, 128, 256, 512] {
+                    mem = mem.child(chip(("p_fs", mb as usize), format!("{mb} MB"), st.filmstrip_mb == mb)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            info!("pref filmstrip_mb -> {mb} (applies to the next opened file)");
+                            this.settings.filmstrip_mb = mb;
+                            this.mark_settings(); cx.notify();
+                        })));
+                }
+                let mut hw = row();
+                for (i, (name, v)) in [("Auto", settings::HwPref::Auto), ("On", settings::HwPref::On), ("Off", settings::HwPref::Off)].into_iter().enumerate() {
+                    hw = hw.child(chip(("p_hw", i), name, st.hw_decode == v)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            info!("pref hw_decode -> {v:?}");
+                            this.settings.hw_decode = v;
+                            this.mark_settings(); cx.notify();
+                        })));
+                }
+                div().flex().flex_col().gap(px(6.0))
+                    .child(checkbox("p_proxy", "Build a scrub proxy", st.proxy_enabled,
+                            "Short-GOP preview copy for fast exact seeking. Off: seek on the source only.")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.proxy_enabled = !this.settings.proxy_enabled;
+                            info!("pref proxy_enabled -> {} (applies to the next opened file)", this.settings.proxy_enabled);
+                            this.mark_settings(); cx.notify();
+                        })))
+                    .child(label("Proxy resolution")).child(res)
+                    .child(row().child(btn("p_clear_proxy", "Clear proxy cache", TXT, 22.0, "Delete cached cutv_proxy_* files in the temp folder (the one in use stays)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let before = proxy_cache_bytes();
+                            crate::proxy::cleanup_all_proxies();
+                            let freed = before.saturating_sub(proxy_cache_bytes());
+                            info!("proxy cache cleared: {freed} bytes freed");
+                            this.status = format!("Proxy cache cleared: {} freed", fmt_bytes(freed as f64));
+                            cx.notify();
+                        }))))
+                    .child(label("Filmstrip memory (instant scrub)")).child(mem)
+                    .child(label("Hardware decode")).child(hw)
+                    .child(div().text_size(px(11.0)).text_color(c(TXT_DIM))
+                        .child("Proxy and memory changes apply to the next opened file."))
+                    .into_any_element()
+            }
+            1 => self.render_output_prefs(cx).into_any_element(),
+            _ => {
+                let mut rc = row();
+                for n in [5usize, 10, 20] {
+                    rc = rc.child(chip(("p_rc", n), n.to_string(), st.recent_max == n)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            debug!("pref recent_max -> {n}");
+                            this.settings.recent_max = n;
+                            this.settings.recent.truncate(n);
+                            this.mark_settings(); cx.notify();
+                        })));
+                }
+                div().flex().flex_col().gap(px(6.0))
+                    .child(checkbox("p_upd", "Check for updates at startup", st.update_check, "Off: never contact the release server")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.update_check = !this.settings.update_check;
+                            info!("pref update_check -> {}", this.settings.update_check);
+                            this.mark_settings(); cx.notify();
+                        })))
+                    .child(checkbox("p_remember", "Remember speed and volume between files", st.remember_playback,
+                            "Off: each opened file starts at 1x speed and 100% volume")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.remember_playback = !this.settings.remember_playback;
+                            debug!("pref remember_playback -> {}", this.settings.remember_playback);
+                            this.mark_settings(); cx.notify();
+                        })))
+                    .child(checkbox("p_confirm", "Confirm before quitting while exporting", st.confirm_quit, "Off: closing the window cancels a running export")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.confirm_quit = !this.settings.confirm_quit;
+                            debug!("pref confirm_quit -> {}", this.settings.confirm_quit);
+                            this.mark_settings(); cx.notify();
+                        })))
+                    .child(label("Recent files kept")).child(rc)
+                    .child(row().child(btn("p_clear_recent", "Clear recent", TXT, 22.0, "Forget the recent files list")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            info!("recent files cleared");
+                            this.settings.recent.clear();
+                            this.mark_settings();
+                            this.status = "Recent files cleared".into();
+                            cx.notify();
+                        }))))
+                    .into_any_element()
+            }
+        };
+
+        div().id("prefs_backdrop").occlude().absolute().size_full().bg(rgba(0x000000a0))
+            .flex().items_center().justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                debug!("preferences closed (click outside)");
+                this.prefs_open = false;
+                cx.notify();
+            }))
+            .child(div().id("prefs").w(px(440.0)).p(px(18.0)).bg(c(BG)).border_1().border_color(c(0x333333)).rounded(px(6.0))
+                .flex().flex_col().gap(px(10.0))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().text_size(px(17.0)).font_weight(FontWeight::BOLD).child("Preferences"))
+                .child(tabs)
+                .child(body)
+                .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child("Esc or click outside to close.")))
     }
 
     fn render_quit_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {
