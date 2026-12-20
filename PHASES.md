@@ -211,8 +211,8 @@ See PLAN.md "Migration to GPUI + ffmpeg-next playback".
 - [x] 15c `main.rs`/`app.rs`/`crop.rs` ported to GPUI: video surface, timeline + thumbnails + IN/OUT drag, transport/edit rows, status bar, export popup, speed popup, crop overlay, drag-and-drop, file picker, all keyboard shortcuts.
   - Differences from the egui build: the Export modal uses option chips instead of combo boxes, and bitrate is a ±500 kbps stepper (GPUI has no built-in text field); no hover tooltips; the speed popup opens above the edit row; `TXT_DIM` is lighter (0x8a8a8a) for legibility. Frames arrive as BGRA from the ffmpeg-next player (15b) and go straight into a `RenderImage`.
   - Launch-checked with `cargo run --release -- sample.mp4` (window opens, thumbnails load, timeline scrub seeks, no panics). Playback/export not exercised by hand yet (15d).
-- [ ] 15d Integrate, `cargo build --release`, manual playback/seek/step/export check on a sample video.
-- [ ] 15e Docs: CLAUDE.md, FILE_INDEX.md, README.md, `.cargo/config.toml` comments, installer notes (no GStreamer runtime).
+- [ ] 15d Integrate, `cargo build --release`, manual playback/seek/step/export check on a sample video. Partly checked: SB verified playback, scrub and speed by hand; exports, GIF and audio sync are not yet checked, so this stays unticked.
+- [x] 15e Docs: CLAUDE.md, FILE_INDEX.md, README.md, `.cargo/config.toml` comments, installer notes (no GStreamer runtime). `vcpkg-overlay/gstreamer` is kept but marked unused in FILE_INDEX.md.
 
 ## Phase 16 — side-panel layout + QoL (target v0.3.0, 2026-12-20)
 
@@ -235,7 +235,7 @@ QoL brainstormed by Claude (included; SB can strike any):
 - [x] 16l Estimated output size and duration shown under the Export section.
 - [x] 16m Clear-IN/OUT (Backspace) and a warning before quitting while an export is running.
 
-Before starting: 15d (manual playback/seek/export check of the merged GPUI + ffmpeg-next build) and 15e (docs) are still open.
+Before starting: 15d (export, GIF and audio-sync check of the merged GPUI + ffmpeg-next build; playback/scrub/speed already checked) is still open.
 
 ## Phase 17 — scrub latency, high-speed playback, GIF settings (target v0.3.1, 2026-12-20)
 
