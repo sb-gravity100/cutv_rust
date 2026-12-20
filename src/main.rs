@@ -11,6 +11,7 @@
 mod app;
 mod crop;
 mod export;
+mod filmstrip;
 mod gif;
 mod icons;
 mod player;
