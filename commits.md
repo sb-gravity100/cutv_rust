@@ -1,3 +1,8 @@
+### `f8a8d78` · 2026-12-21 · feat(ui): foldable side-panel sections (17g)
+- `src/app.rs`
+- `src/settings.rs`
+- `PHASES.md`
+
 ### `af231ba` · 2026-12-21 · docs: bump proxy cache name to v3 in CLAUDE.md
 - `CLAUDE.md`
 
