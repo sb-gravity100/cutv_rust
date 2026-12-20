@@ -179,6 +179,17 @@ Tried and rejected (ffmpeg CLI on the same file): CPU decode alone is 7.1 s; `-h
 
 - **Not done:** "show nearest keyframe first, then refine" for scrubs. With the proxy at 13 ms per exact seek, the drag already lands a seek every 16 ms tick, so it was not needed. The app-side `RenderImage` + `drop_image` per frame was not measured (headless bench); frames are now ≤1280x590 from the proxy, ~3 MB instead of ~10 MB.
 
+## Instant filmstrip scrub, zoom UX, layout, preferences (Phase 18a/b/f-i, 2026-12-21)
+
+- **Filmstrip (18a, `src/filmstrip.rs`).** 3 worker threads keep 320 px wide BGRA frames (source aspect) at a spacing of `max(duration / (cap / frame_bytes), 8 / fps)`; cap is the Preferences filmstrip memory (default 256 MB). Pass 0 decodes source keyframes only; pass 1 starts when the proxy is ready and refines every slot from it. Slots nearest the focus (hover, else playhead) fill first. The seek aims just short of the slot end (`t + 0.95 * half`) because mov lands on the keyframe at or before the target; aiming at the slot centre left ~30 % of slots empty.
+- **Drag behaviour.** `apply_timeline_drag` shows the nearest cached frame (one BGRA copy + one `RenderImage`, no decode) and issues no seek; `tick` issues one exact `Player::seek` once the pointer rests for 80 ms (`SCRUB_SETTLE`), and mouse-up always seeks exactly. The cached frame stays on screen until a frame of the latest seek arrives. With no cached frame near, the old `is_seeking()`-gated seek path runs. Replaced images go to `stale_imgs` and are freed with `cx.drop_image` next tick, so at most two filmstrip images (scrub + hover) are on the GPU.
+- **Measured** (`cargo run --release --example filmstrip_bench -- sample.mp4 <proxy>`; sample.mp4 = 296 s, 2340x1080, 30 fps, sparse source GOP): first cached frame after 29-49 ms; source pass 36/1111 slots (only 36 keyframes in the source) in 3.4-6.1 s; proxy refine 1081/1111 slots in 2.9 s, 195.7 MB at 320x148; drag lookup + copy avg 18 us, worst 1.6 ms over 2000 positions; max distance pointer to shown frame 0.26 s. Before 18a a drag frame needed an exact proxy seek (Phase 17 numbers above).
+- **Zoom UX (18b).** Minus / log slider / plus / Fit (Z) / IN-OUT (Shift+Z) next to the current timecode; a 14 px minimap above the timeline shows the full duration, IN-OUT, playhead, hover and the visible window as a draggable box. Ctrl+wheel unchanged.
+- **18f.** I / O use `hover_t` (timeline or minimap) when set, else the playhead.
+- **18g.** The hover card uses the filmstrip frame when it is closer in time than the nearest strip thumbnail.
+- **18h.** Left column: controls, video, timecodes + zoom, minimap, timeline. Status bar removed; status text shows in the video overlay bar and fades after 4 s (8 s and red for messages containing error/fail/cannot). Update button: top-right of the video. Export progress bar unchanged at the bottom.
+- **18i.** Preferences modal (gear after Open): proxy on/off, proxy height 540/720/1080 (`proxy::set_max_height`, name `cutv_proxy_v3_<h>p_<key>.mp4`), clear proxy cache, filmstrip memory, hardware decode (stored only until 18d), output folder + template (moved from the side panel), open folder after export, update check, remember speed/volume, confirm quit, recent count + clear.
+
 ## Size estimates (Phase 17d)
 
 Shown under the CUT and GIF buttons together, recomputed every render (IN/OUT, crop, speed, export/GIF settings).
