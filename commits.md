@@ -1,3 +1,6 @@
+### `c6b1f41` · 2026-12-21 · docs: plan foldable side-panel sections (Phase 17g)
+- `PHASES.md`
+
 ### `85e0077` · 2026-12-21 · docs: plan faster proxy build and thumbnails (Phase 17e/17f)
 - `PHASES.md`
 
