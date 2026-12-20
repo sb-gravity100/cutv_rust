@@ -1,10 +1,9 @@
 //! In-process trim + codec-matched encode for the final cut export
 //! (`app.rs`'s `do_cut`), via the `ffmpeg-next` crate (libav* bindings)
-//! instead of spawning an `ffmpeg` CLI subprocess. Playback (`player.rs`)
-//! stays on GStreamer; `probe.rs`'s `ffprobe`/`nvenc_available` calls plus
-//! `proxy.rs`/`thumbs.rs`/`gif.rs` still shell out to the `ffmpeg`/
-//! `ffprobe` binaries — only this export path changed, and `ffmpeg`/
-//! `ffprobe` on `PATH` is still a required runtime dependency either way.
+//! instead of spawning an `ffmpeg` CLI subprocess. Playback (`player.rs`),
+//! `probe.rs`, `proxy.rs`, `thumbs.rs` and `gif.rs` also use `ffmpeg-next`
+//! in-process, so no `ffmpeg`/`ffprobe` binary on `PATH` is needed at
+//! runtime (only the FFmpeg DLLs).
 //! See `PLAN.md`'s "The ffmpeg-next export path" for why NVENC here doesn't
 //! carry the same hw_frames_ctx-FFI risk that sank the earlier hand-rolled
 //! `ffmpeg-next` *decoder* attempt: FFmpeg's NVENC *encoders* accept plain
@@ -656,7 +655,7 @@ pub fn cut_video(
     let v_index = ictx.streams().best(media::Type::Video).map(|s| s.index());
     let a_index = ictx.streams().best(media::Type::Audio).map(|s| s.index());
 
-    // IN/OUT are zero-based (GStreamer's timeline); libav pts carry the
+    // IN/OUT are zero-based (`Player`'s timeline); libav pts carry the
     // container's start offset. Shift into libav's absolute timeline so
     // the seek, `in_t_pts` rebasing and trim checks below all agree.
     let offset = crate::probe::start_offset(&ictx);

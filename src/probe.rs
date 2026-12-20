@@ -90,9 +90,9 @@ pub fn stream_rates(path: &str) -> StreamRates {
 
 /// Whether an NVENC h264 encoder is registered in the linked FFmpeg build.
 /// Cached — the registry lookup is cheap but this also runs `ff::init()`,
-/// which only needs to happen once. Unrelated to GStreamer's own
-/// (currently broken) `nvcodec` feature, which is playback-decode only;
-/// this is about `export.rs`'s and `proxy.rs`'s NVENC encoder selection.
+/// which only needs to happen once. This is about `export.rs`'s and
+/// `proxy.rs`'s NVENC encoder selection (playback decode is software
+/// `ffmpeg-next` in `player.rs`).
 pub fn nvenc_available() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| {
@@ -105,7 +105,7 @@ pub fn nvenc_available() -> bool {
 
 /// Earliest start_time (seconds) across the best video and audio streams.
 /// libav packet/frame pts include this container offset (non-zero on
-/// MPEG-TS and some MKV/MP4-with-edit-list sources), while GStreamer
+/// MPEG-TS and some MKV/MP4-with-edit-list sources), while `Player`
 /// playback — where IN/OUT come from — reports a zero-based timeline.
 /// Add this to IN/OUT before seeking/trimming with libav timestamps.
 pub fn start_offset(ictx: &ff::format::context::Input) -> f64 {

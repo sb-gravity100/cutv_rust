@@ -1,5 +1,5 @@
-// Playback via `ffmpeg-next` (decode) + `cpal` (audio output), replacing the
-// GStreamer `playbin` pipeline — see PLAN.md's "Migration to GPUI +
+// Playback via `ffmpeg-next` (decode) + `cpal` (audio output); this replaced
+// the earlier GStreamer `playbin` pipeline — see PLAN.md's "Migration to GPUI +
 // ffmpeg-next playback" (Phase 15b).
 //
 // Design (chosen to avoid Approach 3's failure modes: black screen on load,
@@ -39,7 +39,7 @@ use log::{debug, error, info, trace, warn};
 ///
 /// Pixel data is **BGRA** (4 bytes/pixel, tightly packed rows, `w*h*4`
 /// bytes) — changed from RGB in Phase 15b because GPUI's image path takes
-/// BGRA natively. egui callers must swizzle (see app.rs).
+/// BGRA natively. callers wrapping it as a `gpui::RenderImage` need no swizzle (see app.rs).
 pub struct DecodedFrame {
     pub bgra: Vec<u8>,
     pub w: u32,
