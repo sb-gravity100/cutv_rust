@@ -24,7 +24,7 @@ fn main() {
     println!("{path}: {dur:.2}s {w}x{h} {fps:.2}fps");
 
     let t0 = Instant::now();
-    let fs = filmstrip::Filmstrip::spawn(path.clone(), dur, w, h, fps, Arc::new(|| {}));
+    let fs = filmstrip::Filmstrip::spawn(path.clone(), dur, w, h, fps, 256 << 20, Arc::new(|| {}));
     let mut first = None;
     let mut last = (0, Instant::now());
     loop {

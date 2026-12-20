@@ -9,7 +9,7 @@
 //! refines every slot from it: the proxy has a keyframe every 8 frames, so
 //! each slot gets a frame within ~4 frames of its own time. Slots are filled
 //! nearest the focus (playhead / pointer) first, then outward. Memory is
-//! capped at `MEM_CAP` by choosing the spacing from the duration.
+//! capped (Preferences, default 256 MB) by choosing the spacing from the duration.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,8 +22,6 @@ use log::{debug, info, trace, warn};
 
 /// Cached frame width in px (height follows the source aspect).
 pub const FS_W: u32 = 320;
-/// Upper bound for all cached pixels together.
-pub const MEM_CAP: usize = 256 * 1024 * 1024;
 /// Finest spacing, seconds.
 const MIN_SPACING: f64 = 0.1;
 const WORKERS: usize = 3;
@@ -63,8 +61,8 @@ pub struct Filmstrip {
 }
 
 /// Slot count and spacing for a clip, bounded by `MEM_CAP` (`frame_bytes` each).
-pub fn plan(duration: f64, frame_bytes: usize, fps: f64) -> (usize, f64) {
-    let max_n = (MEM_CAP / frame_bytes.max(1)).max(1);
+pub fn plan(duration: f64, frame_bytes: usize, fps: f64, mem_cap: usize) -> (usize, f64) {
+    let max_n = (mem_cap / frame_bytes.max(1)).max(1);
     let floor = MIN_SPACING.max(8.0 / fps.max(1.0)); // one proxy GOP
     let spacing = (duration / max_n as f64).max(floor);
     let n = ((duration / spacing).ceil() as usize).clamp(1, max_n);
@@ -72,10 +70,10 @@ pub fn plan(duration: f64, frame_bytes: usize, fps: f64) -> (usize, f64) {
 }
 
 impl Filmstrip {
-    pub fn spawn(path: String, duration: f64, src_w: u32, src_h: u32, fps: f64, waker: crate::util::Waker) -> Self {
+    pub fn spawn(path: String, duration: f64, src_w: u32, src_h: u32, fps: f64, mem_cap: usize, waker: crate::util::Waker) -> Self {
         let w = FS_W.min(src_w.max(2)) & !1;
         let h = (((w as f64 * src_h as f64 / src_w.max(1) as f64).round() as u32).max(2)) & !1;
-        let (n, spacing) = plan(duration, (w * h * 4) as usize, fps);
+        let (n, spacing) = plan(duration, (w * h * 4) as usize, fps, mem_cap);
         info!("filmstrip: {n} slots every {spacing:.3}s at {w}x{h} (<= {} MB)", n * (w * h * 4) as usize / (1 << 20));
         let sh = Arc::new(Shared {
             slots: Mutex::new(Slots { frames: vec![None; n], quality: vec![0; n], claimed: vec![0; n] }),
