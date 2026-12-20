@@ -156,6 +156,27 @@ Causes and fixes:
 - **Full-res BGRA conversion** of the source before the proxy is ready: swscale now outputs at most 1920x1080 (`PREVIEW_MAX_*`).
 - **A 10 MB clone of every frame** into `d.last` during playback; now only during seeks.
 - **The 4x collapse:** with the audio clock starving, the fill loop decoded up to 64 full-res frames (`VQ_HARD_CAP`) before presenting once. The fill pass is now time-boxed (`FILL_BUDGET` 12 ms), frames the clock has passed are not converted (one is still converted every `LATE_CONVERT_EVERY` 50 ms so the picture moves), passed frames are dropped from the queue during the fill, and `skip_loop_filter` is on while playing at >= 2x and behind. Publishing to the UI is capped at ~60/s (`MIN_PUBLISH_GAP`) so the app doesn't build RenderImages it cannot show.
+### Proxy build and thumbnail strip (17e/17f, 2026-12-21)
+
+Measured with `cargo run --release --example proxy_bench -- <file>` (per-stage wall time from `proxy::ProxyTimings`; NVENC on an RTX 3050, 12 logical cores).
+
+| sample.mp4 (2340x1080, 296 s, 8886 frames) | before | after |
+|---|---|---|
+| proxy total | 20.5 s (434 fps) | 11.7–12.1 s (~740 fps) |
+| — video scale (on demux thread) | 11.1 s | ~0.05 s (off-thread) |
+| — audio | 5.3 s (AAC re-encode) | 0.015 s (copy) |
+| thumbnail strip (24) | 11.8 s, first after 0.62 s | 0.08–0.10 s, first after 0.04 s |
+| sample_60fps.mp4 (1080p60, 88 s) thumbs | 22.2 s | 0.18–0.23 s |
+| sample_60fps.mp4 proxy | not measured | 8.8 s |
+
+What changed:
+- **Scaling** runs on a pool of swscale workers (`ScalePool`, half the cores, clamped 2–6), frames re-ordered by sequence number, at most 32 in flight.
+- **Encoding** runs on its own thread (`EncThread`); packets return to the demux thread, which owns the muxer.
+- **Audio** is stream-copied when the source is AAC or MP3 (re-encode only for other codecs). Cache name is now `cutv_proxy_v3_<key>.mp4`.
+- **Thumbs:** 6 workers, each with its own demuxer and decoder, pull slots from a shared counter. Each seeks to the keyframe nearest its slot centre (within ± half a slot, else the one before), feeds only that keyframe packet, then drains with `send_eof` (B-frame reorder delay otherwise held the frame until most of the next GOP was read). `skip_frame=nonkey`. Each thumb is pushed and the UI woken as it lands; app.rs already drew them by `t`, so it needed no change.
+
+Tried and rejected (ffmpeg CLI on the same file): CPU decode alone is 7.1 s; `-hwaccel d3d11va` 14.9 s; `h264_cuvid -resize` 13.5 s; `-hwaccel cuda` fails to initialise on this stream; `skip_loop_filter` no gain; `SWS_FAST_BILINEAR` no gain once scaling was off-thread. The build is now CPU decode-bound (CLI full pipeline is 12.1 s too), so the 3x target is not met. Next lever if still too slow: build in time-ordered chunks so the start becomes scrubbable first (not done).
+
 - **Not done:** "show nearest keyframe first, then refine" for scrubs. With the proxy at 13 ms per exact seek, the drag already lands a seek every 16 ms tick, so it was not needed. The app-side `RenderImage` + `drop_image` per frame was not measured (headless bench); frames are now ≤1280x590 from the proxy, ~3 MB instead of ~10 MB.
 
 ## Size estimates (Phase 17d)
