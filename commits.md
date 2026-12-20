@@ -1,3 +1,6 @@
+### `fd2c417` · 2026-12-21 · docs: plan instant scrub, zoom UX and long/4K file handling (Phase 18)
+- `PHASES.md`
+
 ### `7d00baf` · 2026-12-21 · feat(ui): replace emoji/symbol glyphs with embedded SVG icons (17j)
 - `assets/icons/*.svg`
 - `src/icons.rs`
