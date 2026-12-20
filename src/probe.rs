@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
 use ff::media;
-use log::debug;
+use log::{debug, warn};
 use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
@@ -55,6 +55,37 @@ pub fn probe_video(path: &str) -> Result<VideoInfo> {
 
     debug!("probe: {width}x{height} @ {fps:.3}fps  dur={duration:.3}s");
     Ok(VideoInfo { duration, fps, width, height })
+}
+
+/// Stream bitrates for the export size estimate (Phase 17d).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamRates {
+    /// Video stream bitrate (bits/s), if the container reports one.
+    pub v_bps: Option<u64>,
+    pub v_is_h264: bool,
+    pub has_audio: bool,
+    pub a_bps: Option<u64>,
+}
+
+pub fn stream_rates(path: &str) -> StreamRates {
+    let _ = ff::init();
+    let Ok(ictx) = ff::format::input(&path) else {
+        warn!("stream_rates: cannot open {path}");
+        return StreamRates::default();
+    };
+    let mut r = StreamRates::default();
+    if let Some(v) = ictx.streams().best(media::Type::Video) {
+        let p = v.parameters();
+        r.v_bps = (p.bit_rate() > 0).then_some(p.bit_rate() as u64);
+        r.v_is_h264 = p.id() == ff::codec::Id::H264;
+    }
+    if let Some(a) = ictx.streams().best(media::Type::Audio) {
+        r.has_audio = true;
+        let p = a.parameters();
+        r.a_bps = (p.bit_rate() > 0).then_some(p.bit_rate() as u64);
+    }
+    debug!("stream_rates: {r:?}");
+    r
 }
 
 /// Whether an NVENC h264 encoder is registered in the linked FFmpeg build.

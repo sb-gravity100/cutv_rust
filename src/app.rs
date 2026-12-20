@@ -177,6 +177,7 @@ pub struct CutvApp {
     src_w:    u32,
     src_h:    u32,
     src_bytes: u64,
+    src_rates: crate::probe::StreamRates,
 
     player: Player,
     video_img: Option<Arc<RenderImage>>,
@@ -306,6 +307,7 @@ impl CutvApp {
 
         let src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         CutvApp {
+            src_rates: crate::probe::stream_rates(&path),
             path, duration, fps, src_w, src_h, src_bytes,
             player,
             video_img: None,
@@ -776,6 +778,7 @@ impl CutvApp {
         self.mark_settings();
 
         self.src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        self.src_rates = crate::probe::stream_rates(&path);
         self.path = path;
         self.duration = info.duration;
         self.fps = info.fps;
@@ -925,7 +928,7 @@ impl CutvApp {
 
         gif::spawn_gif_export(
             self.path.clone(), self.in_t, self.out_t,
-            self.src_w, self.src_h, self.crop_rect, self.speed,
+            self.src_w, self.src_h, self.crop_rect, self.speed, self.settings.gif,
             out_path, self.cut_progress_shared.clone(),
             self.gif_result.clone(), self.waker.clone(), cancel,
         );
@@ -1002,24 +1005,49 @@ impl CutvApp {
         });
     }
 
-    /// Estimated output duration and size (16l). Size is a rough guess:
-    /// custom bitrate × duration, else the source's average bitrate scaled
-    /// by the output pixel area and framerate.
-    fn estimate(&self) -> (f64, Option<f64>) {
+    /// Estimated output duration, video size and GIF size (16l, 17d).
+    /// Video: custom bitrate if set; else the bitrate export.rs actually
+    /// targets (the source video stream's own bitrate, carried over when
+    /// the source is H.264 or normalize is off); else (normalize of a
+    /// non-H.264 source = CRF/CQ 18 quality mode) a bits-per-pixel model at
+    /// the output size/fps; last resort, the file's average rate scaled by
+    /// area. Audio: the source audio bitrate (export.rs re-encodes at it),
+    /// 192k if unknown. All of it is an estimate, shown with "~".
+    fn estimate(&self) -> (f64, Option<f64>, f64) {
         let seg = (self.out_t - self.in_t).max(0.0);
         let dur = seg / self.speed.max(0.01);
-        let audio_kbps = 160.0;
-        if let Some(kbps) = self.export_opts.bitrate_kbps {
-            return (dur, Some((kbps as f64 + audio_kbps) * 1000.0 / 8.0 * dur));
-        }
-        if self.src_bytes == 0 || self.duration <= 0.0 { return (dur, None); }
-        let src_rate = self.src_bytes as f64 / self.duration; // bytes per source second
-        let (cw, ch) = self.crop_rect.map_or((self.src_w as f64, self.src_h as f64), |r| (r.w as f64, r.h as f64));
-        let mut area = (cw * ch) / (self.src_w.max(1) as f64 * self.src_h.max(1) as f64);
-        if let Some(h) = self.export_opts.height
-            && (h as f64) < ch { area *= (h as f64 / ch).powi(2); }
-        let fps_f = self.export_opts.fps.map_or(1.0, |f| (f / self.fps.max(1.0)).min(1.0));
-        (dur, Some(src_rate * dur * area * fps_f))
+        let r = self.src_rates;
+        let audio_bps = if r.has_audio { r.a_bps.unwrap_or(192_000) as f64 } else { 0.0 };
+        let (cw, ch) = self.crop_rect.map_or((self.src_w as f64, self.src_h as f64), |c| (c.w as f64, c.h as f64));
+        let gif = self.settings.gif.estimate_bytes(cw.round().max(1.0) as u32, ch.round().max(1.0) as u32, dur);
+        let o = self.export_opts;
+        let mut scale = 1.0;
+        if let Some(h) = o.height && (h as f64) < ch { scale = h as f64 / ch; }
+        let (ow, oh) = (cw * scale, ch * scale);
+        let ofps = o.fps.map_or(self.fps, |f| f.min(self.fps)).max(1.0);
+        let video_bps = if let Some(kbps) = o.bitrate_kbps {
+            Some(kbps as f64 * 1000.0)
+        } else if let Some(v) = r.v_bps.filter(|_| !o.normalize || r.v_is_h264) {
+            Some((v as f64).max(100_000.0))
+        } else if o.normalize {
+            // CRF/CQ 18 H.264: ~0.12 bits/pixel/frame at 1080p30 for typical
+            // footage; bpp falls slowly with resolution (bigger frames
+            // compress better), hence the 0.85 exponent on pixel count.
+            let px = ow * oh;
+            Some(0.12 * px.powf(0.85) * (1920.0f64 * 1080.0).powf(0.15) * ofps)
+        } else {
+            None
+        };
+        let video = match video_bps {
+            Some(b) => Some((b + audio_bps) / 8.0 * dur),
+            None if self.src_bytes > 0 && self.duration > 0.0 => {
+                let src_rate = self.src_bytes as f64 / self.duration;
+                let area = (ow * oh) / (self.src_w.max(1) as f64 * self.src_h.max(1) as f64);
+                Some(src_rate * dur * area * (ofps / self.fps.max(1.0)).min(1.0))
+            }
+            None => None,
+        };
+        (dur, video, gif)
     }
 
     // ── Text fields (16f / 16i) ───────────────────────────────────────────────
@@ -1942,11 +1970,11 @@ impl CutvApp {
             Some(d) => trunc(&file_name(d), 22),
             None => "Next to source".into(),
         };
-        let (est_dur, est_size) = self.estimate();
-        let est = match est_size {
-            Some(b) => format!("Output ≈ {}  ·  ≈ {}", fmt_tc(est_dur), fmt_bytes(b)),
-            None => format!("Output ≈ {}", fmt_tc(est_dur)),
-        };
+        let (est_dur, est_video, est_gif) = self.estimate();
+        let est = format!("Output length {}", fmt_tc(est_dur));
+        let video_size = est_video.map_or("~ ?".to_string(), |b| format!("~{}", fmt_bytes(b)));
+        let gif_size = format!("~{}", fmt_bytes(est_gif));
+        let size_lbl = |s: String| div().text_size(px(11.0)).text_color(c(TXT_DIM)).font_family(MONO).child(s);
 
         div().flex().flex_col().gap(px(6.0))
             .child(section("Export"))
@@ -1982,14 +2010,62 @@ impl CutvApp {
             .child(row()
                 .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
                     .on_click(set(Box::new(|o| *o = Default::default())))))
+            .child(self.render_gif_opts(cx))
             .child(div().pt(px(8.0)).flex().gap(px(6.0))
-                .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
-                    .flex_1().bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
-                    .text_size(px(14.0)).font_weight(FontWeight::BOLD)
-                    .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
-                .child(btn("gif", "GIF", TXT, 40.0, "Export IN → OUT as an animated GIF  (G)")
-                    .w(px(80.0)).text_size(px(14.0)).font_weight(FontWeight::BOLD)
-                    .on_click(cx.listener(|this, _, _, cx| { debug!("GIF clicked"); this.do_gif(); cx.notify(); }))))
+                .child(div().flex_1().flex().flex_col().gap(px(2.0))
+                    .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
+                        .bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
+                        .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
+                    .child(size_lbl(video_size)))
+                .child(div().w(px(90.0)).flex().flex_col().gap(px(2.0))
+                    .child(btn("gif", "GIF", TXT, 40.0, "Export IN → OUT as an animated GIF  (G)")
+                        .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _, _, cx| { debug!("GIF clicked"); this.do_gif(); cx.notify(); })))
+                    .child(size_lbl(gif_size))))
+    }
+
+    /// GIF settings (Phase 17c): width, fps, gifski quality, fast mode, loop.
+    fn render_gif_opts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        type G = crate::gif::GifOpts;
+        let g = self.settings.gif;
+        let label = |t: &'static str| div().text_size(px(12.0)).text_color(c(TXT_DIM)).child(t);
+        let weak = cx.weak_entity();
+        let set = |f: Box<dyn Fn(&mut G)>| {
+            let w = weak.clone();
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = w.update(cx, |this, cx| {
+                    f(&mut this.settings.gif);
+                    debug!("gif opts -> {:?}", this.settings.gif);
+                    this.mark_settings();
+                    cx.notify();
+                });
+            }
+        };
+        let mut wr = row().child(chip("gw_src", "Source", g.width.is_none()).on_click(set(Box::new(|g| g.width = None))));
+        for (i, w) in [320u32, 480, 640, 800, 1080].into_iter().enumerate() {
+            wr = wr.child(chip(("gw", i), format!("{w}"), g.width == Some(w)).on_click(set(Box::new(move |g| g.width = Some(w)))));
+        }
+        let mut fr = row();
+        for (i, f) in [10.0f64, 15.0, 20.0, 25.0, 30.0].into_iter().enumerate() {
+            fr = fr.child(chip(("gfps", i), format!("{f:.0}"), (g.fps - f).abs() < 1e-6).on_click(set(Box::new(move |g| g.fps = f))));
+        }
+        let q = |d: i32| -> Box<dyn Fn(&mut G)> { Box::new(move |g: &mut G| g.quality = (g.quality as i32 + d).clamp(1, 100) as u8) };
+        let qr = row()
+            .child(chip("gq_dec", "−", false).on_click(set(q(-5))))
+            .child(div().font_family(MONO).text_size(px(12.0)).child(format!("{}", g.quality)))
+            .child(chip("gq_inc", "+", false).on_click(set(q(5))));
+        div().flex().flex_col().gap(px(6.0))
+            .child(section("GIF"))
+            .child(label("Width (px, never upscaled)")).child(wr)
+            .child(label("Framerate")).child(fr)
+            .child(label("Quality (1–100)")).child(qr)
+            .child(checkbox("gif_fast", "Fast mode", g.fast, "gifski fast mode: encodes quicker, slightly worse quality")
+                .on_click(set(Box::new(|g| g.fast = !g.fast))))
+            .child(checkbox("gif_loop", "Loop forever", g.loop_forever, "Off: the GIF plays once and stops")
+                .on_click(set(Box::new(|g| g.loop_forever = !g.loop_forever))))
+            .child(row().child(btn("gif_reset", "Reset GIF settings", TXT_DIM, 22.0, "800 px, 20 fps, quality 90, loop")
+                .on_click(set(Box::new(|g| *g = Default::default())))))
     }
 
     fn render_jobs(&self, cx: &mut Context<Self>) -> AnyElement {
