@@ -1,10 +1,10 @@
-# gstreamer-rs's sys crates use pkg-config (via system-deps) to find
-# GStreamer, hence PKG_CONFIG_PATH/PKG_CONFIG pointing at vcpkg's install +
+# ffmpeg-sys-next (the FFmpeg bindings behind ffmpeg-next) uses pkg-config to
+# find FFmpeg, hence PKG_CONFIG_PATH/PKG_CONFIG pointing at vcpkg's install +
 # its bundled pkgconf.exe (no system pkg-config install needed). Built via:
 #   C:\vcpkg\bootstrap-vcpkg.bat
-#   C:\vcpkg\vcpkg.exe install "gstreamer[plugins-base,plugins-good,plugins-bad,libav]:x64-windows"
-# (the "nvcodec" feature currently fails to build in this vcpkg port —
-# missing D3D11 wiring, a vcpkg-side bug — so hardware decode isn't in yet.)
+#   C:\vcpkg\vcpkg.exe install "ffmpeg[avcodec,avdevice,avfilter,avformat,swresample,swscale,nvcodec,x264,x265,vpx,aom,opus,vorbis,gpl]:x64-windows"
+# At runtime vcpkg's bin dir (C:\vcpkg\installed\x64-windows\bin) must be on
+# PATH so the FFmpeg DLLs load. See PLAN.md "Tech stack".
 [env]
 PKG_CONFIG_PATH = "C:/vcpkg/installed/x64-windows/lib/pkgconfig"
 PKG_CONFIG = "C:/vcpkg/installed/x64-windows/tools/pkgconf/pkgconf.exe"
