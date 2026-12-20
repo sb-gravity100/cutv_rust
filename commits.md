@@ -1,3 +1,50 @@
+### `9059763` · 2026-12-21 · docs: tick 18a/18b/18f-18i, record filmstrip numbers
+- `FILE_INDEX.md`
+- `PHASES.md`
+- `PLAN.md`
+
+### `72fe55a` · 2026-12-21 · feat(ui): preferences modal, output folder/template moved there, recent menu under controls (18i)
+- `src/app.rs`
+
+### `4ac1c56` · 2026-12-21 · feat(ui): settings gear icon (18i)
+- `assets/icons/settings.svg`
+- `src/icons.rs`
+
+### `cc073a7` · 2026-12-21 · feat(scrub): filmstrip memory cap as a parameter (18i)
+- `examples/filmstrip_bench.rs`
+- `src/filmstrip.rs`
+
+### `c1f34f4` · 2026-12-21 · feat(proxy): configurable proxy height, included in the cache name (18i)
+- `src/proxy.rs`
+
+### `6bfd0a2` · 2026-12-21 · feat(update): honour the update-check preference (18i)
+- `src/updater.rs`
+
+### `3f1ca9a` · 2026-12-21 · feat(settings): preference fields for proxy, filmstrip, hw decode, app behaviour (18i)
+- `src/settings.rs`
+
+### `8abb200` · 2026-12-21 · feat(ui): status messages in the video overlay bar, status bar removed (18h)
+- `src/app.rs`
+
+### `4421c88` · 2026-12-21 · feat(ui): instant scrub, zoom controls + minimap, I/O at hover, filmstrip hover, reorder left column (18a/18b/18f/18g/18h)
+- `src/app.rs`
+
+### `59ca9d6` · 2026-12-21 · feat(ui): zoom-fit and zoom-range icons (18b)
+- `assets/icons/zoom-fit.svg`
+- `assets/icons/zoom-range.svg`
+- `src/icons.rs`
+
+### `a67f9f3` · 2026-12-21 · feat(scrub): filmstrip cache module and bench (18a)
+- `examples/filmstrip_bench.rs`
+- `src/filmstrip.rs`
+- `src/main.rs`
+
+### `ba4b98e` · 2026-12-21 · docs: plan 18g-18i (hover from filmstrip, layout, preferences)
+- `PHASES.md`
+
+### `45e526b` · 2026-12-21 · docs: plan 18f (I/O at the hover line)
+- `PHASES.md`
+
 ### `fd2c417` · 2026-12-21 · docs: plan instant scrub, zoom UX and long/4K file handling (Phase 18)
 - `PHASES.md`
 
