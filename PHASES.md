@@ -249,6 +249,9 @@ SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
 - [x] 17f Thumbnail strip is too slow. Seek to the nearest keyframe and decode only that frame (no decode-forward), `skip_frame=nonkey`, parallel workers, show each thumb as it lands. Target: the full strip in under ~1 s on the sample.
   - Done 2026-12-21: proxy 20.5 s → 11.7 s on sample.mp4 (1.75x; CPU decode-bound, 3x not reached — HW decode measured slower here), thumbs 11.8 s → 0.08–0.10 s. Numbers in PLAN.md Phase 17.
 - [x] 17g Side-panel sections (Trim, Speed, Crop, Export, GIF, export list) are foldable: click the header (chevron ▸/▾) to collapse or expand; fold state is saved in settings.json.
+- [x] 17h Timeline thumbnails and the hover preview keep the source aspect ratio (were stretched to a fixed 72x44); thumbs are 96 px tall, width by aspect.
+- [x] 17i CUT and GIF buttons (with their size estimates) are pinned to the bottom of the side panel; only the sections above them scroll.
+- [ ] 17j No emoji or symbol glyphs in the UI (✂ 📂 ◀ ▶ ⏸ ▸ ▾ ⚙ etc.). Custom SVG icons in `assets/icons/`, loaded through GPUI's asset source and drawn with `svg()` tinted by the text colour, so they look the same on every machine.
 
 ## Deferred (not scheduled)
 

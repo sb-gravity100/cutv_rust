@@ -56,8 +56,10 @@ const UI_FONT: &str = "Segoe UI";
 
 const PANEL_W: f32 = 300.0;
 const TL_H:    f32 = 58.0;
-const THUMB_W: f32 = 72.0;
 const THUMB_H: f32 = 44.0;
+/// Hover-preview size cap (17h): height, and max width for very wide sources.
+const HOVER_H: f32 = 96.0;
+const HOVER_MAX_W: f32 = 260.0;
 const CROP_HANDLE_R: f32 = 14.0;
 const SPEED_MIN: f64 = 0.1;
 const SPEED_MAX: f64 = 10.0;
@@ -1684,7 +1686,9 @@ impl CutvApp {
                 .map(|(_, i)| i.clone());
             let vb = self.video_bounds.get();
             let tb = self.tl_bounds.get();
-            let (pw, ph) = (THUMB_W * 2.0, THUMB_H * 2.0);
+            let aspect = self.src_w as f32 / self.src_h.max(1) as f32;
+            let pw = (HOVER_H * aspect).min(HOVER_MAX_W);
+            let ph = pw / aspect;
             let x = (self.t_to_x(ht, tb) - vb.x - pw / 2.0).clamp(0.0, (vb.w - pw).max(0.0));
             let mut card = div().absolute().bottom(px(4.0)).left(px(x)).w(px(pw))
                 .flex().flex_col().items_center().gap(px(2.0))
@@ -1705,6 +1709,8 @@ impl CutvApp {
         let (start, vd, in_t, out_t, pos) = (self.tl_start, self.view_dur(), self.in_t, self.out_t, self.cur_t);
         let hover = if self.drag.is_none() { self.hover_t } else { None };
         let zoomed = self.tl_zoom > 1.0;
+        // Strip tiles keep the source aspect ratio (17h).
+        let thumb_w = THUMB_H * self.src_w as f32 / self.src_h.max(1) as f32;
 
         let paint = canvas(
             move |b: Bounds<Pixels>, _, _| { bounds_cell.set(Rf::from_bounds(b)); },
@@ -1714,10 +1720,10 @@ impl CutvApp {
                 window.paint_quad(fill(b, c(BG_DRK)));
                 window.with_content_mask(Some(gpui::ContentMask { bounds: b }), |window| {
                     for (t, img) in thumbs {
-                        let x0 = tx(t) - THUMB_W / 2.0;
-                        if x0 > r.right() || x0 + THUMB_W < r.x { continue; }
-                        let x0 = if zoomed { x0 } else { x0.clamp(r.x, (r.right() - THUMB_W).max(r.x)) };
-                        let tb = Rf { x: x0, y: r.y, w: THUMB_W, h: THUMB_H }.to_bounds();
+                        let x0 = tx(t) - thumb_w / 2.0;
+                        if x0 > r.right() || x0 + thumb_w < r.x { continue; }
+                        let x0 = if zoomed { x0 } else { x0.clamp(r.x, (r.right() - thumb_w).max(r.x)) };
+                        let tb = Rf { x: x0, y: r.y, w: thumb_w, h: THUMB_H }.to_bounds();
                         let _ = window.paint_image(tb, tb, px(0.0).into(), img, 0, false);
                     }
                     let (in_x, out_x) = (tx(in_t).clamp(r.x, r.right()), tx(out_t).clamp(r.x, r.right()));
@@ -1861,13 +1867,11 @@ impl CutvApp {
     }
 
     fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let sections = div()
             .id("panel")
-            .w(px(PANEL_W))
-            .flex_none()
-            .h_full()
+            .flex_1()
+            .min_h(px(0.0))
             .overflow_y_scroll()
-            .bg(c(BG_PNL))
             .px(px(12.0))
             .pb(px(12.0))
             .flex()
@@ -1877,7 +1881,33 @@ impl CutvApp {
             .child({ let b = self.render_speed(cx).into_any_element(); self.foldable("Speed", b, cx) })
             .child({ let b = self.render_crop(cx).into_any_element(); self.foldable("Crop", b, cx) })
             .child({ let b = self.render_export(cx).into_any_element(); self.foldable("Export", b, cx) })
-            .child(self.render_jobs(cx))
+            .child(self.render_jobs(cx));
+        div().w(px(PANEL_W)).flex_none().h_full().bg(c(BG_PNL)).flex().flex_col()
+            .child(sections)
+            .child(div().flex_none().px(px(12.0)).pb(px(12.0))
+                .border_t_1().border_color(c(BG_DRK))
+                .child(self.render_actions(cx)))
+    }
+
+    /// CUT / GIF buttons with their size estimates, pinned under the
+    /// scrolling panel sections (17i).
+    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, est_video, est_gif) = self.estimate();
+        let video_size = est_video.map_or("~ ?".to_string(), |b| format!("~{}", fmt_bytes(b)));
+        let gif_size = format!("~{}", fmt_bytes(est_gif));
+        let size_lbl = |s: String| div().text_size(px(11.0)).text_color(c(TXT_DIM)).font_family(MONO).child(s);
+        div().pt(px(8.0)).flex().gap(px(6.0))
+                .child(div().flex_1().flex().flex_col().gap(px(2.0))
+                    .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
+                        .bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
+                        .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
+                    .child(size_lbl(video_size)))
+                .child(div().w(px(90.0)).flex().flex_col().gap(px(2.0))
+                    .child(btn("gif", "GIF", TXT, 40.0, "Export IN → OUT as an animated GIF  (G)")
+                        .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                        .on_click(cx.listener(|this, _, _, cx| { debug!("GIF clicked"); this.do_gif(); cx.notify(); })))
+                    .child(size_lbl(gif_size)))
     }
 
     fn render_trim(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1998,11 +2028,8 @@ impl CutvApp {
             Some(d) => trunc(&file_name(d), 22),
             None => "Next to source".into(),
         };
-        let (est_dur, est_video, est_gif) = self.estimate();
+        let (est_dur, _, _) = self.estimate();
         let est = format!("Output length {}", fmt_tc(est_dur));
-        let video_size = est_video.map_or("~ ?".to_string(), |b| format!("~{}", fmt_bytes(b)));
-        let gif_size = format!("~{}", fmt_bytes(est_gif));
-        let size_lbl = |s: String| div().text_size(px(11.0)).text_color(c(TXT_DIM)).font_family(MONO).child(s);
 
         div().flex().flex_col().gap(px(6.0))
             .child(checkbox("normalize", "Normalize (H.264 + AAC .mp4)", o.normalize,
@@ -2038,18 +2065,6 @@ impl CutvApp {
                 .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
                     .on_click(set(Box::new(|o| *o = Default::default())))))
             .child({ let b = self.render_gif_opts(cx).into_any_element(); self.foldable("GIF", b, cx) })
-            .child(div().pt(px(8.0)).flex().gap(px(6.0))
-                .child(div().flex_1().flex().flex_col().gap(px(2.0))
-                    .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
-                        .bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
-                        .text_size(px(14.0)).font_weight(FontWeight::BOLD)
-                        .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
-                    .child(size_lbl(video_size)))
-                .child(div().w(px(90.0)).flex().flex_col().gap(px(2.0))
-                    .child(btn("gif", "GIF", TXT, 40.0, "Export IN → OUT as an animated GIF  (G)")
-                        .text_size(px(14.0)).font_weight(FontWeight::BOLD)
-                        .on_click(cx.listener(|this, _, _, cx| { debug!("GIF clicked"); this.do_gif(); cx.notify(); })))
-                    .child(size_lbl(gif_size))))
     }
 
     /// GIF settings (Phase 17c): width, fps, gifski quality, fast mode, loop.

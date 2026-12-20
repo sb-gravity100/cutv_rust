@@ -20,8 +20,15 @@ pub struct ThumbData {
 }
 
 const N:  u32 = 24;
-const TW: u32 = 72;
-const TH: u32 = 44;
+/// Thumbnail height in px; width follows the source aspect ratio (17h).
+/// 96 px tall so the 2x hover preview stays sharp.
+const TH: u32 = 96;
+
+/// Output size for a `w`x`h` source: height `TH`, width by aspect, even.
+fn thumb_dims(w: u32, h: u32) -> (u32, u32) {
+    let tw = ((TH as f64 * w as f64 / h.max(1) as f64).round() as u32).clamp(16, 512) & !1;
+    (tw, TH)
+}
 
 /// ffmpeg's global microsecond time base (`AV_TIME_BASE`), used by
 /// `format::context::Input::seek`'s stream_index=-1 convention — same
@@ -77,7 +84,8 @@ fn thumb_worker(
         let t = duration * (i as f64 + 0.5) / N as f64;
         match grab_keyframe_at(&mut ictx, v_index, &mut decoder, &mut scaler, t, duration / N as f64 / 2.0) {
             Some(bgra) => {
-                pending.lock().unwrap().push(ThumbData { t, bgra, w: TW, h: TH });
+                let (w, h) = thumb_dims(decoder.width(), decoder.height());
+                pending.lock().unwrap().push(ThumbData { t, bgra, w, h });
                 (waker)();
                 debug!("thumb {}/{N}  t={t:.1}s", i + 1);
             }
@@ -88,7 +96,7 @@ fn thumb_worker(
 
 /// Seeks to the keyframe nearest `t` within its slot and returns the first frame the
 /// decoder produces (the keyframe itself; `skip_frame=nonkey` discards the
-/// rest), scaled to `TW`x`TH` BGRA. No decode-forward to `t`: on a long-GOP
+/// rest), scaled to `thumb_dims` (source aspect) BGRA. No decode-forward to `t`: on a long-GOP
 /// source the thumb shows a moment up to half a slot away from `t` (one GOP
 /// before it if the slot holds no keyframe), which is invisible at strip scale and was the cost of ~0.5 s per thumb.
 /// `MAX_PACKETS` bounds the read if no keyframe is found (broken file).
@@ -134,7 +142,7 @@ fn grab_keyframe_at(
     if scaler.is_none() {
         *scaler = scaling::Context::get(
             frame.format(), frame.width(), frame.height(),
-            format::Pixel::BGRA, TW, TH, scaling::Flags::BILINEAR,
+            format::Pixel::BGRA, thumb_dims(frame.width(), frame.height()).0, TH, scaling::Flags::BILINEAR,
         ).map_err(|e| warn!("thumbs: scaler init failed: {e}")).ok();
     }
     let sc = scaler.as_mut()?;
