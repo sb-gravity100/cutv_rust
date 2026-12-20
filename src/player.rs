@@ -129,7 +129,19 @@ pub struct Player {
 
 impl Player {
     pub fn new(path: &str, duration: f64, fps: f64) -> Self {
-        info!("Player::new path={path} duration={duration:.3} fps={fps:.3}");
+        Self::open(path, None, duration, fps)
+    }
+
+    /// Phase 18c: plays `path` (the source) but routes seeks into finished
+    /// scrub-proxy segments to those segment files; segments that are not
+    /// built yet are played from the source. Playback crosses segment
+    /// boundaries on its own (next segment if built, else the source).
+    pub fn with_proxy(path: &str, segs: crate::proxy::ProxyHandle, duration: f64, fps: f64) -> Self {
+        Self::open(path, Some(segs), duration, fps)
+    }
+
+    fn open(path: &str, segs: Option<crate::proxy::ProxyHandle>, duration: f64, fps: f64) -> Self {
+        info!("Player::new path={path} duration={duration:.3} fps={fps:.3} proxy_segments={}", segs.is_some());
         let ui = Arc::new(Mutex::new(UiShared { frame: None, pos_gen: 0, pos: 0.0, duration }));
         let latest_gen = Arc::new(AtomicU64::new(0));
         let muted = Arc::new(AtomicBool::new(false));
@@ -149,7 +161,7 @@ impl Player {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let ctx = DecodeCtx {
             path: path.to_string(), fps: fps.max(1.0), ui: ui.clone(), latest_gen: latest_gen.clone(),
-            audio, dev_rate,
+            audio, dev_rate, segs,
         };
         thread::Builder::new()
             .name("cutv-decode".into())
@@ -332,6 +344,7 @@ struct DecodeCtx {
     latest_gen: Arc<AtomicU64>,
     audio: Arc<Mutex<AudioShared>>,
     dev_rate: Option<u32>,
+    segs: Option<crate::proxy::ProxyHandle>,
 }
 
 struct QueuedFrame {
@@ -360,6 +373,13 @@ struct Decoder {
     last_convert: Instant,
     /// skip_loop_filter currently enabled (fast-playback decode shortcut).
     fast_decode: bool,
+    /// Source time of this input's local time 0 (proxy segments start at 0).
+    offset: f64,
+    /// Proxy segment index being read, None = the source file.
+    seg: Option<usize>,
+    /// Playback only: after continuing on the source from a segment's end,
+    /// drop frames/audio before this time.
+    resume_skip: Option<f64>,
 }
 
 fn secs(ts: i64, tb: ff::Rational) -> f64 {
@@ -395,25 +415,32 @@ fn build_audio_graph(dec: &ff::decoder::Audio, tb: ff::Rational, speed: f64, kee
     Ok(graph)
 }
 
-fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
-    ff::init()?;
-    let ictx = format::input(&ctx.path)?;
+/// Opens `path` (the source, or a proxy segment with `seg`/`offset`) as a
+/// fresh decoder set: demuxer, video decoder (NVDEC for 4K/HEVC/AV1 sources,
+/// Phase 18d), audio decoder + speed graph.
+fn open_input(ctx: &DecodeCtx, path: &str, seg: Option<usize>, offset: f64, speed: f64, keep_pitch: bool)
+    -> anyhow::Result<Decoder>
+{
+    let t0 = Instant::now();
+    let ictx = format::input(&path)?;
     let v_index = ictx.streams().best(media::Type::Video)
         .ok_or_else(|| anyhow::anyhow!("no video stream"))?.index();
     let vs = ictx.stream(v_index).unwrap();
     let v_tb = vs.time_base();
-    let mut vctx = ff::codec::context::Context::from_parameters(vs.parameters())?;
-    // libavcodec defaults to 1 thread; frame+slice threading (count 0 =
-    // auto) was the single biggest decode-throughput win measured in 17b.
-    vctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0 });
-    let vdec = vctx.decoder().video()?;
-    let container_dur = ictx.duration();
-    if container_dur > 0 {
-        ctx.ui.lock().unwrap().duration = container_dur as f64 / AV_TIME_BASE;
+    let par = vs.parameters();
+    let (sw, sh) = unsafe { ((*par.as_ptr()).width as u32, (*par.as_ptr()).height as u32) };
+    // HW decode only for the source; proxy segments are small H.264.
+    let hw = (seg.is_none() && crate::proxy::hw_decode_wanted(par.id(), sw, sh)).then(|| {
+        let (w, h) = preview_dims(sw, sh);
+        (w & !1, h & !1)
+    });
+    let (vdec, used_hw) = crate::proxy::open_video_decoder(par, hw)?;
+    if seg.is_none() {
+        let container_dur = ictx.duration();
+        if container_dur > 0 {
+            ctx.ui.lock().unwrap().duration = container_dur as f64 / AV_TIME_BASE;
+        }
     }
-
-    let mut speed = 1.0;
-    let mut keep_pitch = true;
 
     let audio = match (ctx.dev_rate, ictx.streams().best(media::Type::Audio)) {
         (Some(dev_rate), Some(s)) => {
@@ -429,16 +456,48 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
             }
         }
         (None, _) => None,
-        (_, None) => { debug!("source has no audio stream; wall clock"); None }
+        (_, None) => { debug!("input has no audio stream; wall clock"); None }
     };
-    let audio_clock = audio.is_some();
-    info!("decode: video {}x{} {:?} tb={v_tb} audio={} clock={}",
-        vdec.width(), vdec.height(), vdec.format(), audio_clock, if audio_clock { "audio" } else { "wall" });
-
-    let mut d = Decoder {
+    info!("decode: open {path} seg={seg:?} offset={offset:.3} video {}x{} {:?} hw={used_hw} tb={v_tb} audio={} in {:?}",
+        vdec.width(), vdec.height(), vdec.format(), audio.is_some(), t0.elapsed());
+    Ok(Decoder {
         ictx, v_index, v_tb, vdec, scaler: None, audio, eof: false, last: None,
         late_before: None, last_convert: Instant::now(), fast_decode: false,
+        offset, seg, resume_skip: None,
+    })
+}
+
+/// The finished proxy segment covering `t`, if any.
+fn route(ctx: &DecodeCtx, t: f64) -> Option<(usize, crate::proxy::ProxySeg)> {
+    let st = ctx.segs.as_ref()?.lock().unwrap();
+    let i = st.seg_at(t)?;
+    Some((i, st.segs[i].clone()))
+}
+
+/// Replaces `d` with a new input, keeping the seek fallback frame. On
+/// failure `d` is left as it was.
+fn switch_input(d: &mut Decoder, ctx: &DecodeCtx, target: Option<(usize, crate::proxy::ProxySeg)>, speed: f64, keep_pitch: bool) -> bool {
+    let r = match &target {
+        Some((i, s)) => open_input(ctx, &s.path.to_string_lossy(), Some(*i), s.start, speed, keep_pitch),
+        None => open_input(ctx, &ctx.path, None, 0.0, speed, keep_pitch),
     };
+    match r {
+        Ok(mut nd) => {
+            nd.last = d.last.take();
+            *d = nd;
+            true
+        }
+        Err(e) => { warn!("decode: switching input to {:?} failed: {e:#}", target.map(|t| t.1.path)); false }
+    }
+}
+
+fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
+    ff::init()?;
+    let mut speed = 1.0;
+    let mut keep_pitch = true;
+    let mut d = open_input(&ctx, &ctx.path, None, 0.0, speed, keep_pitch)?;
+    let audio_clock = d.audio.is_some();
+    info!("decode: clock={}", if audio_clock { "audio" } else { "wall" });
     let dev_rate = ctx.dev_rate.unwrap_or(48_000);
 
     let mut playing = false;
@@ -502,6 +561,15 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
         // ── Seek ──
         if let Some((t, g)) = pending_seek.take() {
             epoch = g;
+            // Phase 18c: seeks into a finished proxy segment read that
+            // segment; anything else reads the source.
+            if ctx.segs.is_some() {
+                let target = route(&ctx, t);
+                if target.as_ref().map(|x| x.0) != d.seg {
+                    debug!("decode: seek {t:.3} switches input {:?} -> {:?}", d.seg, target.as_ref().map(|x| x.0));
+                    switch_input(&mut d, &ctx, target, speed, keep_pitch);
+                }
+            }
             // Always rebuild: atempo/aresample hold pre-seek samples internally.
             if graph_dirty || d.audio.is_some() {
                 if let Some(a) = d.audio.as_mut() {
@@ -572,9 +640,28 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
                 vq.len() < VQ_CAP
             };
             if !want { break; }
-            if let Err(e) = read_and_decode(&mut d, &ctx, &mut vq, None) {
+            let skip = d.resume_skip;
+            if let Err(e) = read_and_decode(&mut d, &ctx, &mut vq, skip) {
                 warn!("decode: read error: {e:#}");
                 break;
+            }
+            if skip.is_some() && vq.back().is_some_and(|f| f.t >= skip.unwrap()) { d.resume_skip = None; }
+            // Phase 18c: a proxy segment ended — continue in the next one if
+            // it is built, else on the source from this point.
+            if d.eof && let Some(k) = d.seg {
+                let (next, end) = {
+                    let st = ctx.segs.as_ref().unwrap().lock().unwrap();
+                    (st.segs.get(k + 1).cloned(), st.segs[k].end)
+                };
+                if end.is_finite() {
+                    let to_source = next.is_none();
+                    debug!("decode: segment {k} ended at {end:.3}; continuing on {}", if to_source { "source" } else { "next segment" });
+                    if switch_input(&mut d, &ctx, next.map(|s| (k + 1, s)), speed, keep_pitch) && to_source {
+                        let ts = (end * AV_TIME_BASE).round() as i64;
+                        if let Err(e) = d.ictx.seek(ts, ..ts) { warn!("decode: source seek({end:.3}) failed: {e}"); }
+                        d.resume_skip = Some(end);
+                    }
+                }
             }
             if ctx.latest_gen.load(Ordering::SeqCst) != epoch { break; }
             // Drop queued frames the clock passed, keeping the newest one.
@@ -630,7 +717,7 @@ enum SeekResult {
 }
 
 fn seek_exact(d: &mut Decoder, ctx: &DecodeCtx, t: f64, epoch: u64, vq: &mut VecDeque<QueuedFrame>) -> SeekResult {
-    let ts = (t.max(0.0) * AV_TIME_BASE).round() as i64;
+    let ts = ((t - d.offset).max(0.0) * AV_TIME_BASE).round() as i64;
     if let Err(e) = d.ictx.seek(ts, ..ts) {
         warn!("decode: demuxer seek({t:.3}) failed: {e}");
     }
@@ -716,7 +803,7 @@ fn drain_video(d: &mut Decoder, ctx: &DecodeCtx, vq: &mut VecDeque<QueuedFrame>,
     let mut f = frame::Video::empty();
     while d.vdec.receive_frame(&mut f).is_ok() {
         let Some(ts) = f.timestamp().or(f.pts()) else { continue };
-        let t = secs(ts, d.v_tb);
+        let t = secs(ts, d.v_tb) + d.offset;
         // During a seek, skip the costly BGRA conversion for frames that will be
         // dropped anyway — except keep converting near the end so a seek past
         // the last frame still has something to show.
@@ -790,7 +877,7 @@ fn drain_audio(d: &mut Decoder, ctx: &DecodeCtx, skip_before: Option<f64>) -> an
     while a.decoder.receive_frame(&mut f).is_ok() {
         let ts = f.timestamp().or(f.pts());
         if let (Some(sb), Some(ts)) = (skip_before, ts) {
-            let start = secs(ts, a.tb);
+            let start = secs(ts, a.tb) + d.offset;
             let end = start + f.samples() as f64 / a.decoder.rate().max(1) as f64;
             if end <= sb {
                 trace!("decode: drop audio frame {start:.3}..{end:.3} < {sb:.3}");

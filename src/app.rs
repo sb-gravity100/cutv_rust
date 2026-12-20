@@ -195,12 +195,15 @@ pub struct CutvApp {
     video_img: Option<Arc<RenderImage>>,
     video_dims: (u32, u32),
 
-    // Scrub proxy (short-GOP transcode, see proxy.rs): `player` plays the
-    // original file until this resolves, then gets swapped to point at the
-    // proxy for fast accurate seeking. Proxy temp files are swept on exit
-    // (`proxy::cleanup_all_proxies`, from `Drop` and main's window-closed hook).
-    pending_proxy: Arc<Mutex<Option<PathBuf>>>,
+    // Scrub proxy (short-GOP transcode in time-ordered segments, see
+    // proxy.rs): `player` plays the original file until the first segment
+    // lands, then is swapped to `Player::with_proxy`, which seeks into built
+    // segments and uses the source elsewhere (18c). Proxy temp files are
+    // swept on exit (`proxy::cleanup_all_proxies`, from `Drop` and main's
+    // window-closed hook).
+    pending_proxy: crate::proxy::ProxyHandle,
     proxy_active: Option<PathBuf>,
+    proxy_done_seen: bool,
 
     frames_this_sec: u32,
     fps_window_start: Instant,
@@ -320,6 +323,7 @@ impl CutvApp {
         player.set_keep_pitch(st.keep_pitch);
         if (st.speed - 1.0).abs() > 1e-6 { player.set_speed(st.speed); }
         crate::proxy::set_max_height(st.proxy_height);
+        crate::proxy::set_hw_decode(hw_force(st.hw_decode));
         let pending_proxy = start_proxy(&st, &path, &waker);
         let filmstrip = Filmstrip::spawn(path.clone(), duration, src_w, src_h, fps, fs_cap(&st), waker.clone());
         let update = updater::spawn_check(waker.clone(), st.update_check);
@@ -354,6 +358,7 @@ impl CutvApp {
             video_dims: (0, 0),
             pending_proxy,
             proxy_active: None,
+            proxy_done_seen: false,
             frames_this_sec: 0,
             fps_window_start: Instant::now(),
             measured_fps: 0.0,
@@ -483,21 +488,27 @@ impl CutvApp {
 
         // ── Swap to the scrub proxy once it's ready ───────────────────────────
         if self.proxy_active.is_none() {
-            let ready = self.pending_proxy.lock().unwrap().take();
-            if let Some(proxy_path) = ready {
-                debug!("swapping playback to scrub proxy: {proxy_path:?}");
+            let first = self.pending_proxy.lock().unwrap().segs.first().map(|s| s.path.clone());
+            if let Some(proxy_path) = first {
+                debug!("swapping playback to segmented scrub proxy (first segment {proxy_path:?})");
                 let was_playing = !self.player.paused;
                 let resume_at = self.player.position;
-                let mut new_player = Player::new(&proxy_path.to_string_lossy(), self.duration, self.fps);
+                let mut new_player = Player::with_proxy(&self.path, self.pending_proxy.clone(), self.duration, self.fps);
                 self.configure_player(&mut new_player);
                 new_player.seek(resume_at);
                 if was_playing { new_player.play(); }
                 self.player = new_player;
-                self.status = "Scrub proxy ready — seeking is now fast".into();
-                self.filmstrip.set_proxy(proxy_path.to_string_lossy().to_string());
+                self.status = "Scrub proxy building — seeking is fast where it is built".into();
+                self.filmstrip.set_proxy(self.pending_proxy.clone());
                 self.proxy_active = Some(proxy_path);
                 changed = true;
             }
+        }
+        if self.proxy_active.is_some() && !self.proxy_done_seen && self.pending_proxy.lock().unwrap().done {
+            debug!("scrub proxy complete");
+            self.proxy_done_seen = true;
+            self.status = "Scrub proxy ready — seeking is now fast".into();
+            changed = true;
         }
 
         // ── Poll player ───────────────────────────────────────────────────────
@@ -907,6 +918,7 @@ impl CutvApp {
             info.width, info.height, info.fps, info.duration);
 
         self.proxy_active = None;
+        self.proxy_done_seen = false;
         self.pending_thumbs = spawn_thumbs(path.clone(), info.duration, self.waker.clone());
         let mut player = Player::new(&path, info.duration, info.fps);
         self.configure_player(&mut player);
@@ -1703,11 +1715,15 @@ impl Render for CutvApp {
     }
 }
 
+fn hw_force(p: settings::HwPref) -> Option<bool> {
+    match p { settings::HwPref::Auto => None, settings::HwPref::On => Some(true), settings::HwPref::Off => Some(false) }
+}
+
 /// Starts the scrub proxy unless Preferences turned it off (18i).
-fn start_proxy(st: &Settings, path: &str, waker: &Waker) -> Arc<Mutex<Option<PathBuf>>> {
+fn start_proxy(st: &Settings, path: &str, waker: &Waker) -> crate::proxy::ProxyHandle {
     if st.proxy_enabled { spawn_proxy(path.to_string(), waker.clone()) } else {
         info!("scrub proxy disabled in Preferences");
-        Arc::new(Mutex::new(None))
+        Default::default()
     }
 }
 
@@ -2608,6 +2624,7 @@ impl CutvApp {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             info!("pref hw_decode -> {v:?}");
                             this.settings.hw_decode = v;
+                            crate::proxy::set_hw_decode(hw_force(v));
                             this.mark_settings(); cx.notify();
                         })));
                 }

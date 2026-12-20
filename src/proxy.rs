@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
 use ff::{codec, format, frame, media, Dictionary, Packet, Rational};
-use log::{debug, warn};
+use log::{debug, trace, warn};
 
 /// Bytes sampled from each end of the source file for `video_cache_key` —
 /// bounded so hashing a multi-GB video stays fast (worst case ~2MiB read)
@@ -86,7 +86,7 @@ pub fn set_max_height(h: u32) {
 fn max_h() -> u32 { MAX_H.load(std::sync::atomic::Ordering::Relaxed) }
 /// Bumped whenever the proxy's format changes, so stale cached proxies
 /// (e.g. pre-17a full-resolution ones) are not reused.
-const PROXY_FORMAT_VERSION: u32 = 3;
+const PROXY_FORMAT_VERSION: u32 = 4;
 
 /// Output size: fit inside 16:9 x max_h() (default 1280x720), never upscale, even dims.
 fn proxy_dims(w: u32, h: u32) -> (u32, u32) {
@@ -96,64 +96,146 @@ fn proxy_dims(w: u32, h: u32) -> (u32, u32) {
     (ev(w as f64 * s), ev(h as f64 * s))
 }
 
-/// Kicks off a background transcode of `path` into a short-GOP proxy file
-/// and returns a handle that resolves to its path once ready. The caller
-/// (app.rs) keeps using the original file until then, then swaps `Player`
-/// over to the proxy at the current position — playback is usable
-/// immediately, just without fast accurate seeking until the proxy lands.
+/// Phase 18c: the proxy is built as time-ordered segment files so the start
+/// of a long source is scrubbable within seconds. Segment k ends at the first
+/// proxy keyframe at or after `seg_boundary(k)`: a short first segment, then
+/// `SEG_LEN` each.
+pub const SEG_FIRST: f64 = 10.0;
+pub const SEG_LEN: f64 = 60.0;
+
+fn seg_boundary(k: usize) -> f64 {
+    SEG_FIRST + SEG_LEN * k as f64
+}
+
+/// One finished proxy segment: covers source time `[start, end)`. Its own
+/// timestamps start at 0, so source time = local time + `start`
+/// (segment 0 has `start` 0 and keeps the source's timestamps).
+#[derive(Debug, Clone)]
+pub struct ProxySeg {
+    pub start: f64,
+    pub end: f64,
+    pub path: PathBuf,
+}
+
+/// Shared, growing list of finished segments (time order, contiguous).
+#[derive(Debug, Default)]
+pub struct ProxyState {
+    pub segs: Vec<ProxySeg>,
+    /// Every segment is built (the whole source is covered).
+    pub done: bool,
+    /// Every build attempt failed; the source stays in use past `segs`.
+    pub failed: bool,
+}
+
+impl ProxyState {
+    /// Index of the finished segment covering source time `t`.
+    pub fn seg_at(&self, t: f64) -> Option<usize> {
+        self.segs.iter().position(|s| t >= s.start - 1e-6 && t < s.end)
+    }
+}
+
+pub type ProxyHandle = Arc<Mutex<ProxyState>>;
+
+/// Kicks off a background transcode of `path` into short-GOP proxy segments
+/// and returns a handle that fills as segments finish. The caller (app.rs)
+/// switches `Player` to `Player::with_proxy` once the first one is in: seeks
+/// into finished segments use the proxy, everything else the source.
 ///
-/// The proxy is named after `video_cache_key(path)`, not the source
-/// filename or process id: if a proxy for this exact content already exists
-/// in the temp dir (built earlier this session, or left over from a
-/// previous session — including a crashed one, since nothing but a clean
-/// app exit deletes them, see `cleanup_all_proxies`) it's reused as-is and
-/// no transcode runs at all.
-pub fn spawn_proxy(path: String, waker: crate::util::Waker) -> Arc<Mutex<Option<PathBuf>>> {
-    let result: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
-    let result2 = result.clone();
+/// Files are named after `video_cache_key(path)`, not the source filename or
+/// process id. A finished build leaves a manifest (`..._<key>.txt`) and is
+/// reused as-is on a later open, also across sessions and crashes (nothing
+/// but a clean app exit deletes them, see `cleanup_all_proxies`). A partial
+/// build is not resumed: it is rebuilt.
+pub fn spawn_proxy(path: String, waker: crate::util::Waker) -> ProxyHandle {
+    let state: ProxyHandle = Arc::new(Mutex::new(ProxyState::default()));
+    let st = state.clone();
 
     thread::spawn(move || {
         let key = video_cache_key(&path).unwrap_or_else(|| {
             // File couldn't be hashed (unreadable, vanished, ...) — fall
-            // back to a pid-based name so the transcode below at least has
-            // somewhere to write; no cross-session reuse in this case.
+            // back to a pid-based name; no cross-session reuse in this case.
             format!("nohash_{}_{}", std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))
         });
-        let out_path = std::env::temp_dir().join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{}p_{key}.mp4", max_h()));
+        let dir = std::env::temp_dir();
+        let h = max_h();
+        let manifest = dir.join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{h}p_{key}.txt"));
 
-        if out_path.is_file() {
-            debug!("scrub proxy: reusing cached proxy for {path} -> {out_path:?}");
-            *result2.lock().unwrap() = Some(out_path);
+        if let Some(segs) = read_manifest(&manifest) {
+            debug!("scrub proxy: reusing {} cached segments for {path} ({manifest:?})", segs.len());
+            let mut s = st.lock().unwrap();
+            s.segs = segs;
+            s.done = true;
+            drop(s);
             (waker)();
             return;
         }
 
-        // Transcode to a .tmp sibling and rename into place only on success,
-        // so a half-written file from an interrupted/crashed transcode is
-        // never mistaken for a valid cached proxy on a later run.
-        let tmp_path = out_path.with_extension("mp4.tmp");
-        let t0 = std::time::Instant::now();
-        debug!("scrub proxy: transcoding {path} -> {out_path:?} (GOP={PROXY_GOP})");
-
-        // Try NVENC first (matches export.rs's own NVENC-then-CPU-libx264
-        // pattern), fall back to libx264 ultrafast if it's unavailable or
-        // fails. Either way: short fixed GOP is what actually matters here,
-        // not the codec/encoder choice.
-        let ok = run_transcode(&path, &tmp_path, true).is_ok()
-            || run_transcode(&path, &tmp_path, false).is_ok();
-
-        if ok && std::fs::rename(&tmp_path, &out_path).is_ok() {
-            debug!("scrub proxy: ready in {:?}", t0.elapsed());
-            *result2.lock().unwrap() = Some(out_path);
-            (waker)();
-        } else {
-            warn!("scrub proxy: transcode failed (both nvenc and libx264) — staying on the original file, seeks will stay slow");
-            let _ = std::fs::remove_file(&tmp_path);
+        let t0 = Instant::now();
+        // HW decode first where it is enabled for this source (hw_decode_wanted),
+        // then CPU decode + NVENC, then CPU decode + libx264 ultrafast.
+        let attempts = [(true, true), (false, true), (false, false)];
+        for (n, (hw, nvenc)) in attempts.into_iter().enumerate() {
+            if hw && !hw_decode_wanted_for(&path) { continue; }
+            let prefix = dir.join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{h}p_{key}_a{n}"));
+            debug!("scrub proxy: attempt {n} hwdec={hw} nvenc={nvenc}: {path} -> {prefix:?}_sNNNN.mp4");
+            st.lock().unwrap().segs.clear();
+            let w2 = waker.clone();
+            let st2 = st.clone();
+            let mut on_seg = move |seg: ProxySeg| {
+                debug!("scrub proxy: segment {:.2}..{:.2} ready ({:?})", seg.start, seg.end, seg.path);
+                st2.lock().unwrap().segs.push(seg);
+                (w2)();
+            };
+            match run_transcode(&path, &prefix, nvenc, hw, &mut on_seg) {
+                Ok(tm) => {
+                    debug!("scrub proxy: ready in {:?} ({tm:?})", t0.elapsed());
+                    let mut s = st.lock().unwrap();
+                    s.done = true;
+                    write_manifest(&manifest, &s.segs);
+                    drop(s);
+                    (waker)();
+                    return;
+                }
+                Err(e) => warn!("scrub proxy: attempt {n} (hwdec={hw} nvenc={nvenc}) failed: {e:#}"),
+            }
         }
+        warn!("scrub proxy: every transcode attempt failed — staying on the original file, seeks will stay slow");
+        st.lock().unwrap().failed = true;
+        (waker)();
     });
 
-    result
+    state
+}
+
+fn read_manifest(path: &std::path::Path) -> Option<Vec<ProxySeg>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let dir = path.parent()?;
+    let mut segs = Vec::new();
+    let mut done = false;
+    for line in text.lines() {
+        if line == "done" { done = true; break; }
+        let mut it = line.splitn(3, ' ');
+        let start: f64 = it.next()?.parse().ok()?;
+        let end: f64 = it.next()?.parse().ok()?;
+        let p = dir.join(it.next()?);
+        if !p.is_file() { debug!("scrub proxy: manifest entry {p:?} missing; rebuilding"); return None; }
+        segs.push(ProxySeg { start, end, path: p });
+    }
+    (done && !segs.is_empty()).then_some(segs)
+}
+
+fn write_manifest(path: &std::path::Path, segs: &[ProxySeg]) {
+    let mut text = String::new();
+    for s in segs {
+        let name = s.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        text.push_str(&format!("{} {} {name}\n", s.start, s.end));
+    }
+    text.push_str("done\n");
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, path)).is_err() {
+        warn!("scrub proxy: failed to write manifest {path:?}");
+    }
 }
 
 /// Deletes every scrub-proxy temp file in the system temp dir — this
@@ -196,159 +278,368 @@ pub struct ProxyTimings {
     pub audio: Duration,
     pub total: Duration,
     pub frames: u64,
+    /// Phase 18c: wall time until the first segment was finished.
+    pub first_seg: Duration,
+    pub segments: usize,
+    pub hw_decode: bool,
 }
 
 /// Blocking transcode for benches (examples/proxy_bench.rs): same code path
-/// as `spawn_proxy`, no cache lookup.
+/// as `spawn_proxy`, no cache lookup. Segments go to `<prefix>_sNNNN.mp4`.
 #[allow(dead_code)] // used by examples/proxy_bench.rs only
-pub fn build_proxy_blocking(src: &str, out: &std::path::Path, nvenc: bool) -> Result<ProxyTimings> {
-    run_transcode(src, out, nvenc)
+pub fn build_proxy_blocking(src: &str, prefix: &std::path::Path, nvenc: bool, hwdec: bool) -> Result<ProxyTimings> {
+    run_transcode(src, prefix, nvenc, hwdec, &mut |_| {})
+}
+
+// ── Hardware decode (Phase 18d) ───────────────────────────────────────────────
+
+/// NVDEC through FFmpeg's `*_cuvid` decoders: frames come back in system
+/// memory (NV12/P010) and `resize` scales on the GPU, so no hw_frames_ctx /
+/// AVHWDeviceContext FFI is needed (the raw-FFI NVDEC path is what froze in
+/// Approach 3, see PLAN.md).
+fn cuvid_name(id: codec::Id) -> Option<&'static str> {
+    match id {
+        codec::Id::H264 => Some("h264_cuvid"),
+        codec::Id::HEVC => Some("hevc_cuvid"),
+        codec::Id::AV1 => Some("av1_cuvid"),
+        codec::Id::VP9 => Some("vp9_cuvid"),
+        _ => None,
+    }
+}
+
+/// Where NVDEC measurably beats CPU decode (PLAN.md Phase 18 numbers):
+/// HEVC/AV1/VP9 at any size, and H.264 above 1080p. 1080p H.264 stays on
+/// the CPU (17e: cuvid was ~2x slower there). That is the Preferences
+/// "Auto" setting; "On" uses NVDEC for every codec it supports, "Off" never.
+pub fn hw_decode_wanted(id: codec::Id, w: u32, h: u32) -> bool {
+    match HW_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
+        2 => false,
+        1 => cuvid_name(id).is_some(),
+        _ => cuvid_name(id).is_some() && (id != codec::Id::H264 || w as u64 * h as u64 > 1920 * 1088),
+    }
+}
+
+/// Preferences `hw_decode` (settings::HwPref): None = Auto (the measured
+/// heuristic above), Some(true) = On, Some(false) = Off.
+static HW_FORCE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub fn set_hw_decode(force: Option<bool>) {
+    debug!("hw decode pref -> {force:?}");
+    HW_FORCE.store(match force { None => 0, Some(true) => 1, Some(false) => 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn hw_decode_wanted_for(path: &str) -> bool {
+    let Ok(ictx) = format::input(&path) else { return false };
+    let Some(s) = ictx.streams().best(media::Type::Video) else { return false };
+    let par = s.parameters();
+    let (w, h) = unsafe { ((*par.as_ptr()).width as u32, (*par.as_ptr()).height as u32) };
+    hw_decode_wanted(par.id(), w, h)
+}
+
+/// Opens a video decoder for `par`. With `hw = Some((w, h))` it tries the
+/// matching cuvid decoder scaled to `w x h` on the GPU first and falls back
+/// to the threaded CPU decoder. Returns whether the HW decoder is in use.
+pub fn open_video_decoder(par: codec::Parameters, hw: Option<(u32, u32)>) -> Result<(ff::decoder::Video, bool)> {
+    if let Some((w, h)) = hw
+        && let Some(name) = cuvid_name(par.id())
+        && let Some(c) = ff::decoder::find_by_name(name)
+    {
+        let mut opts = Dictionary::new();
+        opts.set("resize", &format!("{w}x{h}"));
+        let r = codec::context::Context::from_parameters(par.clone())
+            .and_then(|ctx| ctx.decoder().open_as_with(c, opts))
+            .and_then(|o| o.video());
+        match r {
+            Ok(d) => { debug!("video decode: {name} (NVDEC) resize {w}x{h}"); return Ok((d, true)); }
+            Err(e) => warn!("video decode: {name} unavailable ({e}); using CPU decode"),
+        }
+    }
+    let mut dctx = codec::context::Context::from_parameters(par)?;
+    // libavcodec defaults to 1 thread; frame threading (count 0 = auto) was
+    // the single biggest decode-throughput win measured in 17b.
+    dctx.set_threading(codec::threading::Config { kind: codec::threading::Type::Frame, count: 0 });
+    Ok((dctx.decoder().video()?, false))
 }
 
 struct VStream {
     decoder: ff::decoder::Video,
-    pool: ScalePool,
+    /// Built on the first decoded frame (its real format/size: cuvid output
+    /// is NV12 at the resized size, not what the stream parameters say).
+    pool: Option<ScalePool>,
+    out_dims: (u32, u32),
     enc: EncThread,
-    ost_index: usize,
-    ost_time_base: Rational,
 }
 
 struct AStream {
     decoder: ff::decoder::Audio,
     graph: ff::filter::Graph,
     encoder: ff::encoder::Audio,
-    ost_index: usize,
-    ost_time_base: Rational,
 }
 
-/// Short-GOP, downscaled (`proxy_dims`) transcode of the whole file — no crop,
-/// speed, or trim (unlike `export.rs`'s `cut_video`, which needs all
-/// three). `try_nvenc=false` forces the CPU `libx264` path regardless of
-/// NVENC availability, so `spawn_proxy` can try both in sequence.
-fn run_transcode(src_path: &str, tmp_path: &std::path::Path, try_nvenc: bool) -> Result<ProxyTimings> {
+/// Short-GOP, downscaled (`proxy_dims`) transcode of the whole file into
+/// time-ordered segment files — no crop, speed, or trim (unlike
+/// `export.rs`'s `cut_video`). `try_nvenc=false` forces `libx264`; `hwdec`
+/// tries NVDEC decode (falls back to CPU decode on init failure).
+fn run_transcode(
+    src_path: &str, prefix: &std::path::Path, try_nvenc: bool, hwdec: bool,
+    on_seg: &mut dyn FnMut(ProxySeg),
+) -> Result<ProxyTimings> {
     ff::init()?;
     let t_start = Instant::now();
     let mut tm = ProxyTimings::default();
 
     let mut ictx = format::input(&src_path)?;
-    let tmp_str = tmp_path.to_string_lossy().to_string();
-    let mut octx = format::output_as(&tmp_str, "mp4")?;
-    let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
-
-    let v_index = ictx.streams().best(media::Type::Video).map(|s| s.index());
+    let v_index = ictx.streams().best(media::Type::Video).map(|s| s.index())
+        .ok_or_else(|| anyhow!("no video stream found in: {src_path}"))?;
     let a_index = ictx.streams().best(media::Type::Audio).map(|s| s.index());
 
-    let mut video = match v_index {
-        Some(idx) => {
-            let stream = ictx.stream(idx).ok_or_else(|| anyhow!("video stream vanished"))?;
-            Some(new_vstream(&stream, &mut octx, try_nvenc, global_header)?)
-        }
-        None => None,
-    };
+    let vstream = ictx.stream(v_index).ok_or_else(|| anyhow!("video stream vanished"))?;
+    let (video, vpar, v_tb) = new_vstream(&vstream, try_nvenc, hwdec)?;
+    tm.hw_decode = video.1;
+    let mut video = video.0;
+
     // Phase 17e: AAC/MP3 audio (nearly every source) is stream-copied —
     // re-encoding it to AAC took ~6 of the 20 s on the sample. Anything else
     // (Opus in WebM, PCM, ...) still goes through the AAC re-encode.
-    let mut audio_copy: Option<(usize, Rational, Rational)> = None;
+    let mut audio_copy: Option<Rational> = None;
+    let mut apar: Option<(codec::Parameters, Rational)> = None;
     let mut audio = match a_index {
         Some(idx) => {
             let stream = ictx.stream(idx).ok_or_else(|| anyhow!("audio stream vanished"))?;
             let id = stream.parameters().id();
             if matches!(id, codec::Id::AAC | codec::Id::MP3) {
-                let mut ost = octx.add_stream(ff::encoder::find(codec::Id::None))?;
-                ost.set_parameters(stream.parameters());
-                // Source container's codec tag may not be valid for mp4.
-                unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0; }
                 debug!("scrub proxy: copying {id:?} audio");
-                audio_copy = Some((ost.index(), stream.time_base(), stream.time_base()));
+                audio_copy = Some(stream.time_base());
+                apar = Some((stream.parameters(), stream.time_base()));
                 None
             } else {
                 debug!("scrub proxy: re-encoding {id:?} audio to AAC");
-                Some(new_astream(&stream, &mut octx, global_header)?)
+                let a = new_astream(&stream)?;
+                apar = Some((codec::Parameters::from(&a.encoder), a.encoder.time_base()));
+                Some(a)
             }
         }
         None => None,
     };
-    if video.is_none() {
-        return Err(anyhow!("no video stream found in: {src_path}"));
-    }
 
-    octx.write_header()?;
-    if let Some(v) = &mut video {
-        v.ost_time_base = octx.stream(v.ost_index).ok_or_else(|| anyhow!("output video stream missing"))?.time_base();
-    }
-    if let Some(a) = &mut audio {
-        a.ost_time_base = octx.stream(a.ost_index).ok_or_else(|| anyhow!("output audio stream missing"))?.time_base();
-    }
-    if let Some((oi, _, otb)) = &mut audio_copy {
-        *otb = octx.stream(*oi).ok_or_else(|| anyhow!("output audio stream missing"))?.time_base();
-    }
+    let mut segs = SegWriter::new(prefix, vpar, v_tb, apar, t_start, &mut tm, on_seg)?;
 
     let mut packets = ictx.packets();
     loop {
         let t = Instant::now();
         let Some((stream, mut packet)) = packets.next() else { break };
-        tm.demux += t.elapsed();
+        segs.tm.demux += t.elapsed();
         let idx = stream.index();
-        if Some(idx) == v_index {
-            let v = video.as_mut().unwrap();
+        if idx == v_index {
             let t = Instant::now();
-            v.decoder.send_packet(&packet)?;
-            tm.v_decode += t.elapsed();
-            drain_video(v, &mut octx, &mut tm, false)?;
-        } else if Some(idx) == a_index && let Some((oi, itb, otb)) = audio_copy {
+            video.decoder.send_packet(&packet)?;
+            segs.tm.v_decode += t.elapsed();
+            drain_video(&mut video, &mut segs, false)?;
+        } else if Some(idx) == a_index && let Some(itb) = audio_copy {
             let t = Instant::now();
-            packet.set_stream(oi);
             packet.set_position(-1);
-            packet.rescale_ts(itb, otb);
-            packet.write_interleaved(&mut octx)?;
-            tm.audio += t.elapsed();
+            segs.audio(packet, itb)?;
+            segs.tm.audio += t.elapsed();
         } else if Some(idx) == a_index && let Some(a) = audio.as_mut() {
             let t = Instant::now();
             a.decoder.send_packet(&packet)?;
-            drain_audio(a, &mut octx)?;
-            tm.audio += t.elapsed();
+            drain_audio(a, &mut segs)?;
+            segs.tm.audio += t.elapsed();
         }
     }
     drop(packets);
 
-    if let Some(v) = &mut video {
-        v.decoder.send_eof()?;
-        drain_video(v, &mut octx, &mut tm, true)?;
-        let t = Instant::now();
-        for mut pkt in v.enc.finish()? {
-            write_video_packet(&mut pkt, v.enc.enc_tb, v.ost_index, v.ost_time_base, &mut octx)?;
-        }
-        tm.v_encode += t.elapsed();
+    video.decoder.send_eof()?;
+    drain_video(&mut video, &mut segs, true)?;
+    let t = Instant::now();
+    let enc_tb = video.enc.enc_tb;
+    for pkt in video.enc.finish()? {
+        segs.video(pkt, enc_tb)?;
     }
+    segs.tm.v_encode += t.elapsed();
     if let Some(a) = &mut audio {
         a.decoder.send_eof()?;
-        drain_audio(a, &mut octx)?;
+        drain_audio(a, &mut segs)?;
         a.graph.get("in").ok_or_else(|| anyhow!("filter graph missing 'in'"))?.source().flush()?;
         let mut filtered = frame::Audio::empty();
         while a.graph.get("out").unwrap().sink().frame(&mut filtered).is_ok() {
             a.encoder.send_frame(&filtered)?;
-            drain_audio_packets(&mut a.encoder, a.ost_index, a.ost_time_base, &mut octx)?;
+            drain_audio_packets(&mut a.encoder, &mut segs)?;
         }
         a.encoder.send_eof()?;
-        drain_audio_packets(&mut a.encoder, a.ost_index, a.ost_time_base, &mut octx)?;
+        drain_audio_packets(&mut a.encoder, &mut segs)?;
     }
 
-    octx.write_trailer()?;
+    segs.finish()?;
     tm.total = t_start.elapsed();
     debug!("scrub proxy: timings {tm:?}");
     Ok(tm)
 }
 
-fn new_vstream(
-    stream: &format::stream::Stream, octx: &mut format::context::Output,
-    try_nvenc: bool, global_header: bool,
-) -> Result<VStream> {
-    let mut dctx = codec::context::Context::from_parameters(stream.parameters())?;
-    dctx.set_threading(codec::threading::Config { kind: codec::threading::Type::Frame, count: 0 });
-    let decoder = dctx.decoder().video()?;
-    let (ow, oh) = proxy_dims(decoder.width(), decoder.height());
-    debug!("scrub proxy: {}x{} -> {ow}x{oh}", decoder.width(), decoder.height());
-    let pool = ScalePool::new(decoder.format(), decoder.width(), decoder.height(), ow, oh)?;
+/// Splits the encoded proxy into segment files (Phase 18c). Video packets
+/// arrive in order from one encoder with a fixed short GOP and no B-frames,
+/// so a segment can end before any keyframe: the first keyframe at or after
+/// `seg_boundary(k)` starts segment k+1, and its pts becomes that segment's
+/// zero. Audio packets (copied or encoded) are routed by time; ones past the
+/// current segment's earliest possible end wait until the cut is known.
+struct SegWriter<'a> {
+    prefix: PathBuf,
+    vpar: codec::Parameters,
+    v_tb: Rational,
+    apar: Option<(codec::Parameters, Rational)>,
+    idx: usize,
+    cur: Option<OpenSeg>,
+    pending_audio: std::collections::VecDeque<(f64, Packet)>,
+    t_start: Instant,
+    tm: &'a mut ProxyTimings,
+    on_seg: &'a mut dyn FnMut(ProxySeg),
+}
+
+struct OpenSeg {
+    octx: format::context::Output,
+    tmp: PathBuf,
+    path: PathBuf,
+    start: f64,
+    v_off: i64, // in v_tb
+    v_otb: Rational,
+    a_otb: Rational,
+    v_packets: u64,
+}
+
+fn tb_secs(ts: i64, tb: Rational) -> f64 {
+    ts as f64 * tb.numerator() as f64 / tb.denominator() as f64
+}
+
+impl<'a> SegWriter<'a> {
+    fn new(
+        prefix: &std::path::Path, vpar: codec::Parameters, v_tb: Rational,
+        apar: Option<(codec::Parameters, Rational)>, t_start: Instant,
+        tm: &'a mut ProxyTimings, on_seg: &'a mut dyn FnMut(ProxySeg),
+    ) -> Result<Self> {
+        let mut w = Self {
+            prefix: prefix.to_path_buf(), vpar, v_tb, apar, idx: 0, cur: None,
+            pending_audio: Default::default(), t_start, tm, on_seg,
+        };
+        w.open(0.0, 0)?;
+        Ok(w)
+    }
+
+    fn open(&mut self, start: f64, v_off: i64) -> Result<()> {
+        let path = PathBuf::from(format!("{}_s{:04}.mp4", self.prefix.to_string_lossy(), self.idx));
+        let tmp = path.with_extension("mp4.tmp");
+        let mut octx = format::output_as(&tmp.to_string_lossy().to_string(), "mp4")?;
+        {
+            let mut ost = octx.add_stream(ff::encoder::find(codec::Id::None))?;
+            ost.set_parameters(self.vpar.clone());
+            unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0; }
+            ost.set_time_base(self.v_tb);
+        }
+        if let Some((par, tb)) = &self.apar {
+            let mut ost = octx.add_stream(ff::encoder::find(codec::Id::None))?;
+            ost.set_parameters(par.clone());
+            // Source container's codec tag may not be valid for mp4.
+            unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0; }
+            ost.set_time_base(*tb);
+        }
+        octx.write_header()?;
+        let v_otb = octx.stream(0).ok_or_else(|| anyhow!("output video stream missing"))?.time_base();
+        let a_otb = octx.stream(1).map(|s| s.time_base()).unwrap_or(v_otb);
+        debug!("scrub proxy: segment {} opened at {start:.3} -> {tmp:?}", self.idx);
+        self.cur = Some(OpenSeg { octx, tmp, path, start, v_off, v_otb, a_otb, v_packets: 0 });
+        Ok(())
+    }
+
+    fn close(&mut self, end: f64) -> Result<()> {
+        let Some(mut c) = self.cur.take() else { return Ok(()) };
+        c.octx.write_trailer()?;
+        drop(c.octx);
+        std::fs::rename(&c.tmp, &c.path)?;
+        if self.idx == 0 { self.tm.first_seg = self.t_start.elapsed(); }
+        self.tm.segments += 1;
+        (self.on_seg)(ProxySeg { start: c.start, end, path: c.path });
+        Ok(())
+    }
+
+    fn video(&mut self, mut pkt: Packet, enc_tb: Rational) -> Result<()> {
+        let t = pkt.pts().map(|p| tb_secs(p, enc_tb)).unwrap_or(0.0);
+        let rollover = pkt.is_key() && t >= seg_boundary(self.idx)
+            && self.cur.as_ref().is_some_and(|c| c.v_packets > 0);
+        if rollover {
+            // Audio before the cut belongs to the closing segment.
+            while self.pending_audio.front().is_some_and(|(at, _)| *at < t) {
+                let (_, p) = self.pending_audio.pop_front().unwrap();
+                self.write_audio(p)?;
+            }
+            self.close(t)?;
+            self.idx += 1;
+            self.open(t, pkt.pts().unwrap_or(0))?;
+            self.flush_ready_audio()?;
+        }
+        let c = self.cur.as_mut().ok_or_else(|| anyhow!("no open segment"))?;
+        pkt.set_pts(pkt.pts().map(|p| p - c.v_off));
+        pkt.set_dts(pkt.dts().map(|p| p - c.v_off));
+        pkt.set_stream(0);
+        // rescale from the ENCODER's own time_base (what receive_packet
+        // actually hands back), not the input stream's — see export.rs's
+        // drain_video_packets doc comment.
+        pkt.rescale_ts(enc_tb, c.v_otb);
+        pkt.write_interleaved(&mut c.octx)?;
+        c.v_packets += 1;
+        Ok(())
+    }
+
+    /// `pkt` timestamps are in `tb` (the source stream's, or the AAC encoder's).
+    fn audio(&mut self, mut pkt: Packet, tb: Rational) -> Result<()> {
+        if self.apar.is_none() { return Ok(()); }
+        let t = pkt.pts().map(|p| tb_secs(p, tb)).unwrap_or(f64::MIN);
+        // Store in the output-agnostic form: rescale to the declared input tb.
+        let in_tb = self.apar.as_ref().unwrap().1;
+        if tb != in_tb { pkt.rescale_ts(tb, in_tb); }
+        self.pending_audio.push_back((t, pkt));
+        self.flush_ready_audio()
+    }
+
+    fn flush_ready_audio(&mut self) -> Result<()> {
+        let limit = seg_boundary(self.idx);
+        while self.pending_audio.front().is_some_and(|(t, _)| *t < limit) {
+            let (_, p) = self.pending_audio.pop_front().unwrap();
+            self.write_audio(p)?;
+        }
+        Ok(())
+    }
+
+    fn write_audio(&mut self, mut pkt: Packet) -> Result<()> {
+        let in_tb = self.apar.as_ref().unwrap().1;
+        let c = self.cur.as_mut().ok_or_else(|| anyhow!("no open segment"))?;
+        let off = (c.start * in_tb.denominator() as f64 / in_tb.numerator() as f64).round() as i64;
+        if self.idx > 0 && pkt.pts().is_some_and(|p| p < off) {
+            trace!("scrub proxy: dropping late audio packet before segment {} start", self.idx);
+            return Ok(());
+        }
+        pkt.set_pts(pkt.pts().map(|p| p - off));
+        pkt.set_dts(pkt.dts().map(|p| p - off));
+        pkt.set_stream(1);
+        pkt.rescale_ts(in_tb, c.a_otb);
+        pkt.write_interleaved(&mut c.octx)?;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<()> {
+        while let Some((_, p)) = self.pending_audio.pop_front() {
+            self.write_audio(p)?;
+        }
+        self.close(f64::INFINITY)
+    }
+}
+
+fn new_vstream(stream: &format::stream::Stream, try_nvenc: bool, hwdec: bool)
+    -> Result<((VStream, bool), codec::Parameters, Rational)>
+{
+    let par = stream.parameters();
+    let (sw, sh) = unsafe { ((*par.as_ptr()).width as u32, (*par.as_ptr()).height as u32) };
+    let (ow, oh) = proxy_dims(sw, sh);
+    let hw = (hwdec && hw_decode_wanted(par.id(), sw, sh)).then_some((ow, oh));
+    let (decoder, used_hw) = open_video_decoder(par, hw)?;
+    debug!("scrub proxy: {sw}x{sh} -> {ow}x{oh} (hw decode: {used_hw})");
 
     let (name, mut opts): (&str, Dictionary) = if try_nvenc {
         let mut d = Dictionary::new();
@@ -365,14 +656,14 @@ fn new_vstream(
     // Fixed short GOP with scene-cut adaptive keyframing disabled — the
     // whole point of the proxy (see module doc comment): every seek should
     // only ever have to decode PROXY_GOP frames forward, regardless of
-    // source content.
+    // source content. No B-frames: packets leave the encoder in pts order,
+    // so segments can be cut at any keyframe (SegWriter).
     opts.set("keyint_min", &PROXY_GOP.to_string());
     opts.set("sc_threshold", "0");
+    opts.set("bf", "0");
 
     let enc_codec = ff::encoder::find_by_name(name)
         .ok_or_else(|| anyhow!("no video encoder registered for {name}"))?;
-
-    let mut ost = octx.add_stream(enc_codec)?;
     let mut enc_ctx = codec::context::Context::new_with_codec(enc_codec)
         .encoder()
         .video()?;
@@ -382,32 +673,23 @@ fn new_vstream(
     enc_ctx.set_aspect_ratio(decoder.aspect_ratio());
     enc_ctx.set_time_base(stream.time_base());
     enc_ctx.set_gop(PROXY_GOP);
-    if global_header {
-        enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER);
-    }
+    enc_ctx.set_max_b_frames(0);
+    // mp4 always wants global headers (extradata copied into every segment).
+    enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER);
 
     let encoder = enc_ctx.open_as_with(enc_codec, opts)?;
-    ost.set_parameters(&encoder);
-    ost.set_time_base(stream.time_base());
-
-    Ok(VStream {
-        decoder, pool, enc: EncThread::spawn(encoder),
-        ost_index: ost.index(),
-        ost_time_base: stream.time_base(), // corrected after write_header()
-    })
+    let vpar = codec::Parameters::from(&encoder);
+    Ok(((VStream { decoder, pool: None, out_dims: (ow, oh), enc: EncThread::spawn(encoder) }, used_hw),
+        vpar, stream.time_base()))
 }
 
-fn new_astream(
-    stream: &format::stream::Stream, octx: &mut format::context::Output, global_header: bool,
-) -> Result<AStream> {
+fn new_astream(stream: &format::stream::Stream) -> Result<AStream> {
     let decoder = codec::context::Context::from_parameters(stream.parameters())?
         .decoder()
         .audio()?;
 
     let enc_codec = ff::encoder::find_by_name("aac")
         .ok_or_else(|| anyhow!("no audio encoder registered for aac"))?;
-
-    let mut ost = octx.add_stream(enc_codec)?;
     let mut enc_ctx = codec::context::Context::new_with_codec(enc_codec)
         .encoder()
         .audio()?;
@@ -418,7 +700,7 @@ fn new_astream(
         .map(|cls| cls.best(decoder.channel_layout().channels()))
         .unwrap_or(ff::channel_layout::ChannelLayout::STEREO);
 
-    if global_header { enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER); }
+    enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER);
     enc_ctx.set_rate(decoder.rate() as i32);
     enc_ctx.set_channel_layout(channel_layout);
     enc_ctx.set_format(
@@ -429,8 +711,6 @@ fn new_astream(
     enc_ctx.set_time_base((1, decoder.rate() as i32));
 
     let encoder = enc_ctx.open_as(enc_codec)?;
-    ost.set_parameters(&encoder);
-    ost.set_time_base((1, decoder.rate() as i32));
 
     // Same pattern as export.rs's AudioPipe: the format/channel-layout/rate
     // conversion is an explicit trailing `aformat` filter stage (not the
@@ -450,11 +730,7 @@ fn new_astream(
     }
     let graph = build_audio_graph(&decoder, stream.time_base(), &stages.join(","))?;
 
-    Ok(AStream {
-        decoder, graph, encoder,
-        ost_index: ost.index(),
-        ost_time_base: stream.time_base(), // corrected after write_header()
-    })
+    Ok(AStream { decoder, graph, encoder })
 }
 
 fn build_audio_graph(decoder: &ff::decoder::Audio, tb: Rational, spec: &str) -> Result<ff::filter::Graph> {
@@ -571,38 +847,43 @@ impl Drop for ScalePool {
 
 const SCALE_FLAGS: ff::software::scaling::Flags = ff::software::scaling::Flags::BILINEAR;
 
-fn drain_video(v: &mut VStream, octx: &mut format::context::Output, tm: &mut ProxyTimings, eof: bool) -> Result<()> {
+fn drain_video(v: &mut VStream, segs: &mut SegWriter, eof: bool) -> Result<()> {
     loop {
         let mut frame = frame::Video::empty();
         let t = Instant::now();
         let got = v.decoder.receive_frame(&mut frame).is_ok();
-        tm.v_decode += t.elapsed();
+        segs.tm.v_decode += t.elapsed();
         if !got { break; }
-        tm.frames += 1;
+        segs.tm.frames += 1;
         let t = Instant::now();
-        v.pool.submit(frame)?;
-        let done = v.pool.collect(false)?;
-        tm.v_scale += t.elapsed();
-        encode_scaled(v, done, octx, tm)?;
+        if v.pool.is_none() {
+            let (ow, oh) = v.out_dims;
+            v.pool = Some(ScalePool::new(frame.format(), frame.width(), frame.height(), ow, oh)?);
+        }
+        let pool = v.pool.as_mut().unwrap();
+        pool.submit(frame)?;
+        let done = pool.collect(false)?;
+        segs.tm.v_scale += t.elapsed();
+        encode_scaled(v, done, segs)?;
     }
-    if eof {
+    if eof && let Some(pool) = v.pool.as_mut() {
         let t = Instant::now();
-        let done = v.pool.collect(true)?;
-        tm.v_scale += t.elapsed();
-        encode_scaled(v, done, octx, tm)?;
+        let done = pool.collect(true)?;
+        segs.tm.v_scale += t.elapsed();
+        encode_scaled(v, done, segs)?;
     }
     Ok(())
 }
 
-fn encode_scaled(v: &mut VStream, frames: Vec<frame::Video>, octx: &mut format::context::Output, tm: &mut ProxyTimings) -> Result<()> {
+fn encode_scaled(v: &mut VStream, frames: Vec<frame::Video>, segs: &mut SegWriter) -> Result<()> {
     let t = Instant::now();
     for f in frames {
         v.enc.send(f)?;
     }
-    while let Ok(mut pkt) = v.enc.rx.try_recv() {
-        write_video_packet(&mut pkt, v.enc.enc_tb, v.ost_index, v.ost_time_base, octx)?;
+    while let Ok(pkt) = v.enc.rx.try_recv() {
+        segs.video(pkt, v.enc.enc_tb)?;
     }
-    tm.v_encode += t.elapsed();
+    segs.tm.v_encode += t.elapsed();
     Ok(())
 }
 
@@ -662,43 +943,23 @@ impl Drop for EncThread {
     }
 }
 
-fn write_video_packet(
-    pkt: &mut Packet, enc_tb: Rational, ost_index: usize, ost_tb: Rational,
-    octx: &mut format::context::Output,
-) -> Result<()> {
-    pkt.set_stream(ost_index);
-    // rescale from the ENCODER's own time_base (what receive_packet
-    // actually hands back), not the input stream's — see export.rs's
-    // drain_video_packets doc comment for the WebM-source bug that
-    // distinction caused on the audio side.
-    pkt.rescale_ts(enc_tb, ost_tb);
-    pkt.write_interleaved(octx)?;
-    Ok(())
-}
-
-fn drain_audio(a: &mut AStream, octx: &mut format::context::Output) -> Result<()> {
+fn drain_audio(a: &mut AStream, segs: &mut SegWriter) -> Result<()> {
     let mut frame = frame::Audio::empty();
     while a.decoder.receive_frame(&mut frame).is_ok() {
         a.graph.get("in").ok_or_else(|| anyhow!("filter graph missing 'in'"))?.source().add(&frame)?;
         let mut filtered = frame::Audio::empty();
         while a.graph.get("out").unwrap().sink().frame(&mut filtered).is_ok() {
             a.encoder.send_frame(&filtered)?;
-            drain_audio_packets(&mut a.encoder, a.ost_index, a.ost_time_base, octx)?;
+            drain_audio_packets(&mut a.encoder, segs)?;
         }
     }
     Ok(())
 }
 
-fn drain_audio_packets(
-    encoder: &mut ff::encoder::Audio, ost_index: usize, ost_tb: Rational,
-    octx: &mut format::context::Output,
-) -> Result<()> {
+fn drain_audio_packets(encoder: &mut ff::encoder::Audio, segs: &mut SegWriter) -> Result<()> {
     let mut pkt = Packet::empty();
     while encoder.receive_packet(&mut pkt).is_ok() {
-        pkt.set_stream(ost_index);
-        pkt.rescale_ts(encoder.time_base(), ost_tb);
-        pkt.write_interleaved(octx)?;
+        segs.audio(std::mem::replace(&mut pkt, Packet::empty()), encoder.time_base())?;
     }
     Ok(())
 }
-

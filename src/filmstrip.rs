@@ -50,7 +50,7 @@ struct Shared {
     w:       u32,
     h:       u32,
     focus:   AtomicU64, // f64 bits
-    proxy:   Mutex<Option<String>>,
+    proxy:   Mutex<Option<crate::proxy::ProxyHandle>>,
     stop:    AtomicBool,
     started: Instant,
     waker:   crate::util::Waker,
@@ -94,10 +94,11 @@ impl Filmstrip {
         Self { sh }
     }
 
-    /// Starts pass 1 (refine from the short-GOP proxy).
-    pub fn set_proxy(&self, path: String) {
-        debug!("filmstrip: proxy ready -> refine pass ({path})");
-        *self.sh.proxy.lock().unwrap() = Some(path);
+    /// Starts pass 1 (refine from the short-GOP proxy). With the segmented
+    /// proxy (18c) each slot is refined once the segment covering it is built.
+    pub fn set_proxy(&self, segs: crate::proxy::ProxyHandle) {
+        debug!("filmstrip: proxy segments available -> refine pass");
+        *self.sh.proxy.lock().unwrap() = Some(segs);
     }
 
     /// Workers fill slots nearest `t` first.
@@ -141,7 +142,7 @@ impl Drop for Filmstrip {
 }
 
 /// Claims the slot nearest the focus that still needs `pass`.
-fn claim(sh: &Shared, pass: u8) -> Option<usize> {
+fn claim(sh: &Shared, pass: u8, ok: &dyn Fn(f64) -> bool) -> Option<usize> {
     let focus = f64::from_bits(sh.focus.load(Ordering::Relaxed));
     let c = ((focus / sh.spacing).max(0.0) as usize).min(sh.n - 1);
     let mut s = sh.slots.lock().unwrap();
@@ -150,7 +151,9 @@ fn claim(sh: &Shared, pass: u8) -> Option<usize> {
         let hi = if d > 0 { Some(c + d).filter(|i| *i < sh.n) } else { None };
         if lo.is_none() && hi.is_none() { break; }
         for i in [lo, hi].into_iter().flatten() {
-            if s.claimed[i] <= pass && (s.frames[i].is_none() || s.quality[i] < pass) {
+            if s.claimed[i] <= pass && (s.frames[i].is_none() || s.quality[i] < pass)
+                && ok((i as f64 + 0.5) * sh.spacing)
+            {
                 s.claimed[i] = pass + 1;
                 return Some(i);
             }
@@ -165,6 +168,9 @@ struct Src {
     dec:     ff::decoder::Video,
     scaler:  Option<scaling::Context>,
     tb:      f64,
+    /// Source time of local 0 (proxy segments), and which segment is open.
+    off:     f64,
+    seg:     Option<usize>,
 }
 
 fn open(path: &str) -> Result<Src, ff::Error> {
@@ -173,7 +179,7 @@ fn open(path: &str) -> Result<Src, ff::Error> {
     let (v_index, tb) = (st.index(), f64::from(st.time_base()));
     let mut dec = ff::codec::context::Context::from_parameters(st.parameters())?.decoder().video()?;
     unsafe { (*dec.as_mut_ptr()).skip_frame = ff::ffi::AVDiscard::AVDISCARD_NONKEY; }
-    Ok(Src { ictx, v_index, dec, scaler: None, tb })
+    Ok(Src { ictx, v_index, dec, scaler: None, tb, off: 0.0, seg: None })
 }
 
 fn worker(id: usize, src_path: &str, sh: &Shared) {
@@ -184,17 +190,18 @@ fn worker(id: usize, src_path: &str, sh: &Shared) {
     };
     let mut idle_logged = false;
     while !sh.stop.load(Ordering::Relaxed) {
-        if pass == 0 {
-            let p = sh.proxy.lock().unwrap().clone();
-            if let Some(p) = p {
-                match open(&p) {
-                    Ok(s) => { debug!("filmstrip{id}: switched to proxy"); src = s; pass = 1; }
-                    Err(e) => { warn!("filmstrip{id}: open proxy failed: {e}"); *sh.proxy.lock().unwrap() = None; }
+        let segs = sh.proxy.lock().unwrap().clone();
+        if pass == 0 && segs.is_some() { debug!("filmstrip{id}: switched to proxy segments"); pass = 1; }
+        let built = |t: f64| segs.as_ref().is_none_or(|h| h.lock().unwrap().seg_at(t).is_some());
+        let Some(i) = claim(sh, pass, &built) else {
+            if pass == 1 {
+                if segs.as_ref().is_some_and(|h| { let s = h.lock().unwrap(); s.done || s.failed }) {
+                    debug!("filmstrip{id}: refine pass done in {:?}", sh.started.elapsed());
+                    break;
                 }
+                thread::sleep(Duration::from_millis(100));
+                continue;
             }
-        }
-        let Some(i) = claim(sh, pass) else {
-            if pass == 1 { debug!("filmstrip{id}: refine pass done in {:?}", sh.started.elapsed()); break; }
             if !idle_logged {
                 debug!("filmstrip{id}: source pass done in {:?}, waiting for proxy", sh.started.elapsed());
                 idle_logged = true;
@@ -203,6 +210,15 @@ fn worker(id: usize, src_path: &str, sh: &Shared) {
             continue;
         };
         let t = (i as f64 + 0.5) * sh.spacing;
+        if pass == 1 && let Some(h) = &segs {
+            let seg = { let s = h.lock().unwrap(); s.seg_at(t).map(|k| (k, s.segs[k].clone())) };
+            if let Some((k, sg)) = seg && src.seg != Some(k) {
+                match open(&sg.path.to_string_lossy()) {
+                    Ok(mut s) => { s.off = sg.start; s.seg = Some(k); src = s; trace!("filmstrip{id}: opened proxy segment {k}"); }
+                    Err(e) => { warn!("filmstrip{id}: open proxy segment {k} failed: {e}"); continue; }
+                }
+            }
+        }
         match grab(&mut src, t, sh.spacing / 2.0, sh.w, sh.h) {
             Some((pts, bgra)) => {
                 // A long-GOP source keyframe may belong to another slot.
@@ -231,6 +247,7 @@ fn grab(s: &mut Src, t: f64, half: f64, w: u32, h: u32) -> Option<(f64, Vec<u8>)
     // Demuxers like mov land on the keyframe at or before the target, so aim
     // just short of the slot end: any keyframe inside the slot is then found
     // instead of the previous slot's (measured: ~30% empty slots otherwise).
+    let t = t - s.off;
     let ts = us(t + half * 0.95);
     if s.ictx.seek(ts, us(t - half)..ts).is_err() && s.ictx.seek(ts, ..ts).is_err() {
         trace!("filmstrip: seek({t:.3}) failed");
@@ -261,5 +278,5 @@ fn grab(s: &mut Src, t: f64, half: f64, w: u32, h: u32) -> Option<(f64, Vec<u8>)
     let data = out.data(0);
     let mut v = Vec::with_capacity((w * h * 4) as usize);
     for row in 0..h as usize { v.extend_from_slice(&data[row * stride..row * stride + w as usize * 4]); }
-    Some((pts, v))
+    Some((pts + s.off, v))
 }

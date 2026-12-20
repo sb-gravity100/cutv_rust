@@ -5,6 +5,7 @@
 //! from a pointer position to a frame being available = `nearest()` lookup
 //! + the BGRA copy app.rs does before wrapping it as a RenderImage).
 #[path = "../src/filmstrip.rs"] #[allow(dead_code)] mod filmstrip;
+#[path = "../src/proxy.rs"] #[allow(dead_code)] mod proxy;
 #[path = "../src/util.rs"] #[allow(dead_code)] mod util;
 
 use std::sync::Arc;
@@ -40,7 +41,10 @@ fn main() {
     }
     if let Some(px) = proxy {
         let t1 = Instant::now();
-        fs.set_proxy(px);
+        // A single proxy file = one segment covering everything.
+        fs.set_proxy(std::sync::Arc::new(std::sync::Mutex::new(proxy::ProxyState {
+            segs: vec![proxy::ProxySeg { start: 0.0, end: f64::INFINITY, path: px.into() }], done: true, failed: false,
+        })));
         let mut last = (0, Instant::now());
         loop {
             let (f, n, bytes, r) = fs.stats();
