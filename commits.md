@@ -1,3 +1,8 @@
+### `39297a7` · 2026-12-21 · fix(ui): keep thumbnail aspect ratio (17h), pin CUT/GIF to panel footer (17i)
+- `src/app.rs`
+- `src/thumbs.rs`
+- `PHASES.md`
+
 ### `c6b0222` · 2026-12-21 · chore: release v0.3.1
 - `Cargo.toml`
 - `Cargo.lock`
