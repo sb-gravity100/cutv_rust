@@ -247,6 +247,7 @@ SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
 - [x] 17d Expected output size for BOTH the video export and the GIF, shown at the same time next to the CUT and GIF buttons, updating live with IN/OUT, crop, speed and export/GIF settings. Video estimate: with normalize/re-encode and no custom bitrate, use the encoder target (typical bits-per-pixel of the chosen codec/CRF at output res/fps) instead of only the source average bitrate; labelled "~". GIF estimate: width×height×fps×duration × quality factor, calibrated against real GIF exports of sample.mp4.
 - [ ] 17e Scrub proxy build is still too slow for SB (~31 s for the 296 s sample). Measure decode vs scale vs encode time. Candidates: hardware decode (d3d11va/cuda via ffmpeg-next hw device), NVENC p1/fastest preset, GPU or fast-bilinear scaling, more decode threads; build in time-ordered chunks so the start of the video is scrubbable first. Target: at least 3x faster.
 - [ ] 17f Thumbnail strip is too slow. Seek to the nearest keyframe and decode only that frame (no decode-forward), `skip_frame=nonkey`, parallel workers, show each thumb as it lands. Target: the full strip in under ~1 s on the sample.
+- [ ] 17g Side-panel sections (Trim, Speed, Crop, Export, GIF, export list) are foldable: click the header (chevron ▸/▾) to collapse or expand; fold state is saved in settings.json.
 
 ## Deferred (not scheduled)
 
