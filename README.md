@@ -17,9 +17,8 @@ Frame-accurate scrubbing, near-lossless cuts, GIF export, and it updates itself.
 
 <p>
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-CE422B?style=flat-square&logo=rust&logoColor=white">
-  <img alt="egui" src="https://img.shields.io/badge/egui-UI-3b3f5c?style=flat-square">
-  <img alt="GStreamer" src="https://img.shields.io/badge/GStreamer-playback-D52E2E?style=flat-square&logo=gstreamer&logoColor=white">
-  <img alt="FFmpeg" src="https://img.shields.io/badge/FFmpeg-export-007808?style=flat-square&logo=ffmpeg&logoColor=white">
+  <img alt="GPUI" src="https://img.shields.io/badge/GPUI-UI-3b3f5c?style=flat-square">
+  <img alt="FFmpeg" src="https://img.shields.io/badge/FFmpeg-playback%20%26%20export-007808?style=flat-square&logo=ffmpeg&logoColor=white">
   <img alt="gifski" src="https://img.shields.io/badge/gifski-GIF-6a4c93?style=flat-square">
 </p>
 
@@ -81,7 +80,7 @@ Grab **`cutv-setup-x.y.z.exe`** from the [latest release](https://github.com/sb-
 After that, CUTV keeps itself current: when a new release is out, an **Update & restart** button appears in the status bar.
 
 > [!IMPORTANT]
-> The installer ships the CUTV executable only. The **GStreamer and FFmpeg runtime** (vcpkg build, see below) must already be on the machine, or the app won't start.
+> The installer ships the CUTV executable only. The **FFmpeg runtime** (vcpkg build, see below) must already be on the machine, with vcpkg's `bin` folder on `PATH`, or the app won't start.
 
 ## Usage
 
@@ -96,12 +95,12 @@ Run `cutv` with no argument to open the newest video in the current folder. If t
 <details>
 <summary><strong>Prerequisites</strong></summary>
 
-- Rust (stable, edition 2024)
-- [vcpkg](https://vcpkg.io) at `C:\vcpkg` with GStreamer and FFmpeg:
+- Rust stable 1.100 or newer (GPUI's macro crate needs a recent compiler)
+- [vcpkg](https://vcpkg.io) at `C:\vcpkg` with FFmpeg:
   ```bash
-  C:\vcpkg\vcpkg.exe install "gstreamer[plugins-base,plugins-good,plugins-bad,libav]:x64-windows" --overlay-ports=vcpkg-overlay
+  C:\vcpkg\vcpkg.exe install "ffmpeg[avcodec,avdevice,avfilter,avformat,swresample,swscale,nvcodec,x264,x265,vpx,aom,opus,vorbis,gpl]:x64-windows"
   ```
-- `GST_PLUGIN_PATH` and `PATH` pointed at vcpkg's install (see `PLAN.md` → *Architecture decision*). `.cargo/config.toml` already handles `pkg-config` for the build.
+- vcpkg's `bin` folder (`C:\vcpkg\installed\x64-windows\bin`) on `PATH` so the FFmpeg DLLs are found at runtime (see `PLAN.md` → *Tech stack*). `.cargo/config.toml` already handles `pkg-config` for the build.
 
 </details>
 
@@ -110,7 +109,7 @@ cargo run --release -- path/to/video.mp4
 ```
 
 > [!NOTE]
-> Always use `--release`. The debug build's per-frame conversion is about 50× slower, which caps playback at around 9 fps.
+> Always use `--release`. In a debug build the per-frame decode, BGRA conversion and image upload run many times slower, so playback stutters badly.
 
 Logging defaults to `debug` and also goes to `cutv.log` next to the exe. Use `RUST_LOG=info` for quieter output or `RUST_LOG=trace` for per-frame timings. Set `CUTV_NO_UPDATE=1` to skip the update check.
 
@@ -131,16 +130,16 @@ npm run release -- --notes-file notes.md
 ## How it works
 
 ```
-┌────────────┐   playbin + D3D11 convert   ┌──────────┐
-│   video    │ ──────────────────────────▶ │  egui UI │
-└────────────┘                             └──────────┘
+┌────────────┐   ffmpeg-next decode + cpal   ┌──────────┐
+│   video    │ ────────────────────────────▶ │ GPUI UI  │
+└────────────┘                               └──────────┘
       │  background: scrub proxy · thumbnails     │ IN/OUT, crop, speed
       ▼                                           ▼
   short-GOP proxy (fast exact seeks)      ffmpeg-next export (from the ORIGINAL source)
 ```
 
-Playback goes through GStreamer, and exports always read the original file, never the proxy. The design history (three playback architectures and why two were dropped) is in [`PLAN.md`](PLAN.md).
+Playback runs on an in-process FFmpeg decode thread with cpal audio, and exports always read the original file, never the proxy. The design history (the playback architectures tried so far and why each was replaced) is in [`PLAN.md`](PLAN.md).
 
 <div align="center">
-<sub>Built with Rust · egui · GStreamer · FFmpeg · gifski</sub>
+<sub>Built with Rust · GPUI · FFmpeg · gifski</sub>
 </div>
