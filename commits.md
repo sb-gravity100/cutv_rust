@@ -1,3 +1,6 @@
+### `53422d9` · 2026-12-21 · docs: update copilot instructions for GPUI + ffmpeg-next
+- `.github/copilot-instructions.md`
+
 ### `9451741` · 2026-12-21 · docs: fix stale GStreamer/egui wording in src comments
 - `src/export.rs`
 - `src/player.rs`
