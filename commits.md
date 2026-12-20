@@ -1,3 +1,21 @@
+### `5af80ff` · 2026-12-20 · docs: tick Phase 16, index settings.rs and new app.rs layout
+- `PHASES.md`
+- `FILE_INDEX.md`
+
+### `a67c0a1` · 2026-12-20 · feat(ui): side-panel layout and QoL features (Phase 16a-16m)
+- `src/app.rs`
+- `src/main.rs`
+- `Cargo.lock`
+
+### `1bf366f` · 2026-12-20 · feat: export cancel flag, player volume, settings.rs, crop aspect + time parsing helpers
+- `src/export.rs`
+- `src/gif.rs`
+- `src/player.rs`
+- `src/settings.rs`
+- `src/crop.rs`
+- `src/util.rs`
+- `Cargo.toml`
+
 ### `b0d688a` · 2026-12-20 · docs: plan side-panel layout and QoL features (Phase 16)
 - `PLAN.md`
 - `PHASES.md`
