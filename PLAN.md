@@ -133,6 +133,33 @@ SB's decision: move the UI from `eframe`/`egui` to Zed's **GPUI** (`gpui` crate 
 
 The single-column egui-era layout with popups is replaced by a two-column GPUI layout: video + timeline + transport on the left, a fixed right panel with Trim / Speed / Crop / Export sections and the CUT/GIF buttons. Every setting is visible without opening a popup. Settings persist in `%APPDATA%\cutv\settings.json` (new `settings.rs`). See PHASES.md Phase 16 for the QoL list.
 
+## Scrub and high-speed playback perf (Phase 17, v0.3.1, 2026-12-20)
+
+Measured headless with `cargo run --release --example player_check -- sample.mp4 [--proxy] --bench` (sample.mp4: 2340x1080, 30 fps, 296 s). Drag = one seek per 16 ms tick, gated on `is_seeking()` like app.rs.
+
+| | before (full-res proxy) | after (1280x590 proxy) | original file before → after |
+|---|---|---|---|
+| random paused seek p50 / max | 39 / 76 ms | 13 / 16 ms | 329 / 887 → 110 / 218 ms |
+| drag: landed seeks/s | 20 | 59 (every tick) | 1.7 → 7.7 |
+| +1 frame step mean | 30 ms | 10.5 ms | 648 → 174 ms |
+| 2x presented fps | 21 | 59 | 35 → 57 |
+| 4x presented fps / media advance in 3 s | 1.0 / 5.9 s (want 12) | 55 / 12.0 s | 1.7 / 9.8 → 42 / 12.0 |
+| 8x presented fps / advance | 1.3 / 7.0 s (want 24) | 52 / 23.9 s | 1.7 / 9.0 → 42 / 16.5 |
+
+Causes and fixes:
+- **libavcodec decoded on one thread** (its default). `player.rs` and `proxy.rs` now enable frame threading (auto count).
+- **Full-res proxy.** The proxy is preview only (export reads the source), so `proxy.rs` scales it to fit 1280x720 (`proxy_dims`). The cache name is now `cutv_proxy_v2_<key>.mp4` (`PROXY_FORMAT_VERSION`) so old full-res proxies are not reused; `cleanup_all_proxies` still sweeps them (`cutv_proxy_*`).
+- **Full-res BGRA conversion** of the source before the proxy is ready: swscale now outputs at most 1920x1080 (`PREVIEW_MAX_*`).
+- **A 10 MB clone of every frame** into `d.last` during playback; now only during seeks.
+- **The 4x collapse:** with the audio clock starving, the fill loop decoded up to 64 full-res frames (`VQ_HARD_CAP`) before presenting once. The fill pass is now time-boxed (`FILL_BUDGET` 12 ms), frames the clock has passed are not converted (one is still converted every `LATE_CONVERT_EVERY` 50 ms so the picture moves), passed frames are dropped from the queue during the fill, and `skip_loop_filter` is on while playing at >= 2x and behind. Publishing to the UI is capped at ~60/s (`MIN_PUBLISH_GAP`) so the app doesn't build RenderImages it cannot show.
+- **Not done:** "show nearest keyframe first, then refine" for scrubs. With the proxy at 13 ms per exact seek, the drag already lands a seek every 16 ms tick, so it was not needed. The app-side `RenderImage` + `drop_image` per frame was not measured (headless bench); frames are now ≤1280x590 from the proxy, ~3 MB instead of ~10 MB.
+
+## Size estimates (Phase 17d)
+
+Shown under the CUT and GIF buttons together, recomputed every render (IN/OUT, crop, speed, export/GIF settings).
+- **Video:** custom bitrate if set; else the bitrate `export.rs` targets (the source video stream bitrate, used when the source is H.264 or normalize is off); else (normalize of a non-H.264 source, CRF/CQ 18) `0.12 bpp` at 1080p, scaled by pixels^0.85, × output fps; else the file's average rate × area. Plus source audio bitrate (192k if unknown). Not yet compared against real exports.
+- **GIF:** `GifOpts::estimate_bytes` = w·h·frames·bpp(q), bpp = 0.02 + 0.36·q^1.5 (q = quality/100) × (295200/px)^0.1. Calibrated with `examples/gif_calib.rs` on sample.mp4, 4 s clips: at 30 s real sizes were 9677 KB (800 px/20 fps/q90), 2450 KB (480/15/q70), 885 KB (480/15/q30), estimate/real 0.62-0.78; at 150 s 5171 / 1036 / 378 KB, estimate/real 1.45-1.54. Content (motion/noise) moves the real size ~2x, so the estimate sits in the middle. Fast mode measured within 2-6% of normal size and is not modelled.
+
 ## Features to add (all approved, in priority order)
 
 1. ~~**Cut progress bar**~~ — done, see `PHASES.md` Phase 2.

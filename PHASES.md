@@ -240,10 +240,11 @@ Before starting: 15d (manual playback/seek/export check of the merged GPUI + ffm
 ## Phase 17 — scrub latency, high-speed playback, GIF settings (target v0.3.1, 2026-12-20)
 
 SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
-- [ ] 17a Scrubbing feels slow even on the gop=8 proxy. Measure seek-to-frame time per scrub step (`RUST_LOG=debug`) and fix the cause (candidates: proxy at full 2340x1080 source res, full-res swscale to BGRA every frame, scrub gating waits on full decode, per-frame `RenderImage` upload). Target: scrub steps land in under ~50 ms on the proxy.
-- [ ] 17b Playback lags at higher speeds. At N× the decoder must do N× the work; skip presenting frames the clock has passed, drop non-reference decode where possible (`skip_frame`), and decode the proxy (not the source) during playback. Target: smooth 4× on the sample.
-- [ ] 17c GIF settings in the side panel's Export section: width (or scale %), fps, quality (gifski 1–100), fast mode, loop on/off. Saved in settings.json. Size estimate covers GIFs.
-- [ ] 17d Expected output size for BOTH the video export and the GIF, shown at the same time next to the CUT and GIF buttons, updating live with IN/OUT, crop, speed and export/GIF settings. Video estimate: with normalize/re-encode and no custom bitrate, use the encoder target (typical bits-per-pixel of the chosen codec/CRF at output res/fps) instead of only the source average bitrate; labelled "~". GIF estimate: width×height×fps×duration × quality factor, calibrated against real GIF exports of sample.mp4.
+- [x] 17a Scrubbing feels slow even on the gop=8 proxy. Measure seek-to-frame time per scrub step (`RUST_LOG=debug`) and fix the cause (candidates: proxy at full 2340x1080 source res, full-res swscale to BGRA every frame, scrub gating waits on full decode, per-frame `RenderImage` upload). Target: scrub steps land in under ~50 ms on the proxy.
+- [x] 17b Playback lags at higher speeds. At N× the decoder must do N× the work; skip presenting frames the clock has passed, drop non-reference decode where possible (`skip_frame`), and decode the proxy (not the source) during playback. Target: smooth 4× on the sample.
+- [x] 17c GIF settings in the side panel's Export section: width (or scale %), fps, quality (gifski 1–100), fast mode, loop on/off. Saved in settings.json. Size estimate covers GIFs.
+  - Done: see PLAN.md "Scrub and high-speed playback perf (Phase 17)". Proxy seek p50 39→13 ms, drag 20→59 landed seeks/s, 4x presents 55 fps (was 1).
+- [x] 17d Expected output size for BOTH the video export and the GIF, shown at the same time next to the CUT and GIF buttons, updating live with IN/OUT, crop, speed and export/GIF settings. Video estimate: with normalize/re-encode and no custom bitrate, use the encoder target (typical bits-per-pixel of the chosen codec/CRF at output res/fps) instead of only the source average bitrate; labelled "~". GIF estimate: width×height×fps×duration × quality factor, calibrated against real GIF exports of sample.mp4.
 
 ## Deferred (not scheduled)
 
