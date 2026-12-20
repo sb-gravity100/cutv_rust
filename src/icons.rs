@@ -17,7 +17,7 @@ macro_rules! icons {
 icons!(
     "play", "pause", "step-back", "step-forward", "skip-start", "skip-end", "rewind", "fast-forward",
     "chevron-right", "chevron-down", "panel-left", "panel-right", "volume", "volume-mute",
-    "folder-open", "scissors", "loop", "reset", "minus", "plus",
+    "folder-open", "scissors", "loop", "reset", "minus", "plus", "zoom-fit", "zoom-range",
 );
 
 /// GPUI asset source backed by the embedded icon table.
