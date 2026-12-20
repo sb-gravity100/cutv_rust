@@ -1,3 +1,28 @@
+### `47ca27c` · 2026-12-21 · docs: FILE_INDEX proxy naming for v4 segments
+- `FILE_INDEX.md`
+
+### `3217ceb` · 2026-12-21 · docs: record Phase 18c-18e numbers, tick items, update FILE_INDEX
+- `FILE_INDEX.md`
+- `PHASES.md`
+- `PLAN.md`
+
+### `e3f2eba` · 2026-12-21 · perf(proxy): Auto HW decode for HEVC/AV1/VP9 only, H.264 stays on CPU (18d)
+- `src/proxy.rs`
+
+### `c6b4a06` · 2026-12-21 · feat(proxy): HW decode follows the hw_decode preference; filmstrip refines from proxy segments
+- `examples/player_check.rs`
+
+### `5c5a7c2` · 2026-12-21 · test: segment and HW-decode modes in proxy_bench/player_check (18e)
+- `examples/player_check.rs`
+- `examples/proxy_bench.rs`
+
+### `57f3dc5` · 2026-12-21 · feat(proxy): segmented scrub proxy and NVDEC source decode (18c, 18d)
+- `examples/filmstrip_bench.rs`
+- `src/app.rs`
+- `src/filmstrip.rs`
+- `src/player.rs`
+- `src/proxy.rs`
+
 ### `9059763` · 2026-12-21 · docs: tick 18a/18b/18f-18i, record filmstrip numbers
 - `FILE_INDEX.md`
 - `PHASES.md`
