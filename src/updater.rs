@@ -39,8 +39,12 @@ pub struct ReadyUpdate {
 pub type PendingUpdate = Arc<Mutex<Option<ReadyUpdate>>>;
 
 /// Starts the background check; the slot fills only if a verified update is ready.
-pub fn spawn_check(waker: crate::util::Waker) -> PendingUpdate {
+pub fn spawn_check(waker: crate::util::Waker, enabled: bool) -> PendingUpdate {
     let slot: PendingUpdate = Arc::new(Mutex::new(None));
+    if !enabled {
+        info!("updater: disabled in Preferences");
+        return slot;
+    }
     if std::env::var_os("CUTV_NO_UPDATE").is_some() {
         info!("updater: disabled via CUTV_NO_UPDATE");
         return slot;
