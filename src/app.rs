@@ -2084,7 +2084,9 @@ impl CutvApp {
     }
 
     fn render_timecodes(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let zoom = if self.tl_zoom > 1.0 { format!("zoom ×{:.1}", self.tl_zoom) } else { String::new() };
+        // 18j: left/right groups share the spare width equally (flex_1, basis 0)
+        // and the zoom readout has a fixed slot, so the centre group never moves.
+        let zoom = if self.tl_zoom > 1.0 { format!("×{:.1}", self.tl_zoom) } else { String::new() };
         div()
             .flex_none()
             .h(px(34.0))
@@ -2092,16 +2094,15 @@ impl CutvApp {
             .px(px(10.0))
             .flex()
             .items_center()
-            .justify_between()
             .font_family(MONO)
-            .child(div().flex().items_center().gap(px(4.0))
+            .child(div().flex_1().flex_basis(px(0.0)).flex().items_center().gap(px(4.0))
                 .child(div().text_size(px(11.0)).text_color(c(C_IN)).child("IN"))
                 .child(self.field("tc_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx)))
-            .child(div().flex().items_center().gap(px(10.0))
+            .child(div().flex_none().flex().items_center().gap(px(10.0))
                 .child(self.field("tc_cur", EditTarget::Cur, fmt_tc(self.cur_t), TXT, 104.0, cx))
-                .child(self.render_zoom(cx)))
-            .child(div().flex().items_center().gap(px(4.0))
-                .child(div().text_size(px(10.0)).text_color(c(TXT_DIM)).child(zoom))
+                .child(self.render_zoom(cx))
+                .child(div().w(px(44.0)).text_size(px(10.0)).text_color(c(TXT_DIM)).child(zoom)))
+            .child(div().flex_1().flex_basis(px(0.0)).flex().items_center().justify_end().gap(px(4.0))
                 .child(div().text_size(px(11.0)).text_color(c(C_OUT)).child("OUT"))
                 .child(self.field("tc_out", EditTarget::Out, fmt_tc(self.out_t), C_OUT, 100.0, cx))
                 .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child(format!("/ {}", fmt_tc(self.duration)))))
