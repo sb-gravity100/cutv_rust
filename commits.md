@@ -1,3 +1,6 @@
+### `85e0077` · 2026-12-21 · docs: plan faster proxy build and thumbnails (Phase 17e/17f)
+- `PHASES.md`
+
 ### `53422d9` · 2026-12-21 · docs: update copilot instructions for GPUI + ffmpeg-next
 - `.github/copilot-instructions.md`
 
