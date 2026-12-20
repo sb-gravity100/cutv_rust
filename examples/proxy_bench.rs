@@ -1,8 +1,10 @@
 //! Headless perf bench for the scrub proxy build (src/proxy.rs) and the
 //! timeline thumbnail strip (src/thumbs.rs), Phase 17e/17f.
 //! Usage:
-//!   cargo run --release --example proxy_bench -- sample.mp4 [--cpu] [--no-proxy] [--no-thumbs]
-//! Writes the proxy to the temp dir as cutv_bench_proxy.mp4 (not the cache name).
+//!   cargo run --release --example proxy_bench -- sample.mp4 [--cpu] [--no-hw] [--no-proxy] [--no-thumbs]
+//! --cpu: libx264 instead of NVENC; --no-hw: CPU decode even where NVDEC is wanted.
+//! Writes the proxy segments to the temp dir as cutv_bench_proxy_sNNNN.mp4
+//! (not the cache name) and deletes them afterwards.
 #[path = "../src/proxy.rs"] #[allow(dead_code)] mod proxy;
 #[path = "../src/thumbs.rs"] #[allow(dead_code)] mod thumbs;
 #[path = "../src/util.rs"] #[allow(dead_code)] mod util;
@@ -41,13 +43,21 @@ fn main() {
     }
 
     if !has("--no-proxy") {
-        let out = std::env::temp_dir().join("cutv_bench_proxy.mp4");
-        let _ = std::fs::remove_file(&out);
-        match proxy::build_proxy_blocking(&path, &out, !has("--cpu")) {
-            Ok(tm) => println!("proxy: {tm:#?}\n  -> {out:?} {} bytes, {:.0} fps",
-                std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0),
-                tm.frames as f64 / tm.total.as_secs_f64()),
+        let prefix = std::env::temp_dir().join("cutv_bench_proxy");
+        let sweep = || for e in std::fs::read_dir(std::env::temp_dir()).unwrap().flatten() {
+            if e.file_name().to_string_lossy().starts_with("cutv_bench_proxy_s") { let _ = std::fs::remove_file(e.path()); }
+        };
+        sweep();
+        match proxy::build_proxy_blocking(&path, &prefix, !has("--cpu"), !has("--no-hw")) {
+            Ok(tm) => {
+                let bytes: u64 = std::fs::read_dir(std::env::temp_dir()).unwrap().flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("cutv_bench_proxy_s"))
+                    .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0)).sum();
+                println!("proxy: {tm:#?}\n  -> {} segments, {bytes} bytes, {:.0} fps, first segment after {:?}",
+                    tm.segments, tm.frames as f64 / tm.total.as_secs_f64(), tm.first_seg);
+            }
             Err(e) => println!("proxy: FAILED {e}"),
         }
+        sweep();
     }
 }
