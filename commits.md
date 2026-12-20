@@ -1,3 +1,19 @@
+### `af231ba` · 2026-12-21 · docs: bump proxy cache name to v3 in CLAUDE.md
+- `CLAUDE.md`
+
+### `7af3988` · 2026-12-21 · docs: record 17e/17f proxy and thumbnail perf results
+- `FILE_INDEX.md`
+- `PHASES.md`
+- `PLAN.md`
+
+### `f6b6884` · 2026-12-21 · perf: parallel keyframe-only thumbnail strip (17f)
+- `examples/proxy_bench.rs`
+- `src/thumbs.rs`
+
+### `250def6` · 2026-12-21 · perf: parallel scale + encode threads and AAC audio copy for scrub proxy (17e)
+- `examples/proxy_bench.rs`
+- `src/proxy.rs`
+
 ### `c6b1f41` · 2026-12-21 · docs: plan foldable side-panel sections (Phase 17g)
 - `PHASES.md`
 
