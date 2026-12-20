@@ -30,6 +30,8 @@ pub struct Settings {
     pub name_template: String,
     /// None = next to the source file.
     pub out_dir: Option<String>,
+    /// GIF export settings (Phase 17c).
+    pub gif: crate::gif::GifOpts,
 }
 
 impl Default for Settings {
@@ -50,6 +52,7 @@ impl Default for Settings {
             recent: Vec::new(),
             name_template: DEFAULT_TEMPLATE.into(),
             out_dir: None,
+            gif: crate::gif::GifOpts::default(),
         }
     }
 }

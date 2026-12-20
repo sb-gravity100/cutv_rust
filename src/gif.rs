@@ -23,11 +23,58 @@ use log::{debug, warn};
 
 use crate::crop::CropRect;
 
-const GIF_WIDTH: u32 = 800;
-const GIF_FPS: f64 = 20.0;
-// gifski's `quality` (1-100): lower = lossier/smaller, higher = closer to
-// source.
-const GIF_QUALITY: u8 = 90;
+/// User GIF settings (Phase 17c), persisted in settings.json.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct GifOpts {
+    /// Output width; None = source (or crop) width. Never upscaled.
+    pub width: Option<u32>,
+    pub fps: f64,
+    /// gifski quality 1-100: lower = lossier/smaller.
+    pub quality: u8,
+    /// gifski fast mode: quicker, slightly worse quality.
+    pub fast: bool,
+    /// Loop forever (true) or play once (false).
+    pub loop_forever: bool,
+}
+
+impl Default for GifOpts {
+    fn default() -> Self {
+        // The pre-17c hardcoded values.
+        GifOpts { width: Some(800), fps: 20.0, quality: 90, fast: false, loop_forever: true }
+    }
+}
+
+impl GifOpts {
+    /// Output frame size for a `base_w` x `base_h` (cropped) source.
+    pub fn dims(&self, base_w: u32, base_h: u32) -> (u32, u32) {
+        let w = self.width.unwrap_or(base_w).min(base_w).max(2);
+        let h = ((base_h as f64 * w as f64 / base_w.max(1) as f64).round() as u32).max(2);
+        (w, h)
+    }
+
+    /// Rough output size in bytes for `out_dur` seconds of output (17d).
+    /// bytes ≈ w·h·frames·bpp(quality); bpp calibrated against real gifski
+    /// exports of sample.mp4 (see PLAN.md "Size estimates"). Real size is
+    /// strongly content-dependent (motion, noise, palette), so ±50% is normal.
+    pub fn estimate_bytes(&self, base_w: u32, base_h: u32, out_dur: f64) -> f64 {
+        let (w, h) = self.dims(base_w, base_h);
+        let frames = (out_dur * self.fps).round().max(1.0);
+        let q = self.quality.clamp(1, 100) as f64 / 100.0;
+        let px = (w as f64 * h as f64).max(1.0);
+        // Smaller frames cost more bytes per pixel (less spatial redundancy).
+        let bpp = (GIF_BPP_FLOOR + GIF_BPP_SPAN * q.powf(1.5)) * (GIF_REF_PX / px).powf(0.1);
+        px * frames * bpp
+    }
+}
+
+/// Calibration (17d, sample.mp4 4 s clips at 30 s and 150 s, 800x369 and
+/// 480x222): measured 0.06-0.42 bytes/px/frame; content swings it ~2x.
+/// bpp(q) = FLOOR + SPAN * q^1.5 at REF_PX, scaled by (REF_PX/px)^0.1.
+/// Fast mode measured within 2-6% of normal, so it is not modelled.
+const GIF_BPP_FLOOR: f64 = 0.02;
+const GIF_BPP_SPAN: f64 = 0.36;
+const GIF_REF_PX: f64 = 800.0 * 369.0;
 
 /// ffmpeg's global microsecond time base (`AV_TIME_BASE`) — same
 /// constant/pattern `export.rs`/`thumbs.rs` use for seeking.
@@ -69,6 +116,7 @@ pub fn spawn_gif_export(
     src_h: u32,
     crop: Option<CropRect>,
     speed: f64,
+    opts: GifOpts,
     out_path: String,
     progress: Arc<Mutex<f32>>,
     result: Arc<Mutex<Option<GifOutcome>>>,
@@ -80,8 +128,9 @@ pub fn spawn_gif_export(
         // to separately track "cropped dimensions" elsewhere.
         let base_w = crop.map_or(src_w, |r| r.w.round().max(1.0) as u32);
         let base_h = crop.map_or(src_h, |r| r.h.round().max(1.0) as u32);
-        let gif_w = GIF_WIDTH.min(base_w).max(2);
-        let gif_h = ((base_h as f64 * gif_w as f64 / base_w as f64).round() as u32).max(2);
+        let (gif_w, gif_h) = opts.dims(base_w, base_h);
+        let gif_fps = opts.fps.clamp(1.0, 50.0);
+        debug!("gif: {gif_w}x{gif_h} @ {gif_fps}fps opts={opts:?}");
 
         let mut filters = Vec::new();
         if let Some(r) = crop {
@@ -91,7 +140,7 @@ pub fn spawn_gif_export(
             filters.push(format!("setpts={:.6}*PTS", 1.0 / speed));
         }
         filters.push(format!("scale={gif_w}:{gif_h}:flags=lanczos"));
-        filters.push(format!("fps={GIF_FPS}"));
+        filters.push(format!("fps={gif_fps}"));
         // gifski needs packed RGBA8 — forced as an explicit trailing
         // `format=rgba` filter stage (text, same string-graph parser as
         // everything else here), same reasoning as export.rs's `aformat`
@@ -106,7 +155,7 @@ pub fn spawn_gif_export(
         // setpts filter above when speed != 1 — the source segment lasts
         // `dur` seconds, but the output runs for `dur / speed`.
         let out_dur = dur / speed.max(0.01);
-        let total_frames = ((out_dur * GIF_FPS).round() as usize).max(1);
+        let total_frames = ((out_dur * gif_fps).round() as usize).max(1);
 
         let settings = Settings {
             // Frames are already scaled by the filter chain, so pin
@@ -114,9 +163,9 @@ pub fn spawn_gif_export(
             // giving it the exact dimensions already produced.
             width: Some(gif_w),
             height: Some(gif_h),
-            quality: GIF_QUALITY,
-            fast: false,
-            repeat: Repeat::Infinite,
+            quality: opts.quality.clamp(1, 100),
+            fast: opts.fast,
+            repeat: if opts.loop_forever { Repeat::Infinite } else { Repeat::Finite(0) },
         };
         let (collector, writer) = match gifski::new(settings) {
             Ok(cw) => cw,
@@ -130,7 +179,7 @@ pub fn spawn_gif_export(
 
         let frames_cancel = cancel.clone();
         let frames_thread = thread::spawn(move || -> usize {
-            match extract_frames(&path, in_t, out_t, &vf, collector, &frames_cancel) {
+            match extract_frames(&path, in_t, out_t, &vf, gif_fps, collector, &frames_cancel) {
                 Ok(n) => n,
                 Err(e) => {
                     warn!("gif frame extraction failed: {e:#}");
@@ -190,7 +239,7 @@ fn ts_secs(pts: i64, tb: Rational) -> f64 {
 /// the filter-spec string `vf` (crop/setpts/scale/fps/format, see
 /// `spawn_gif_export`), and pushes each resulting RGBA frame into
 /// `collector`. Returns the number of frames pushed.
-fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, collector: Collector, cancel: &AtomicBool) -> Result<usize> {
+fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, fps: f64, collector: Collector, cancel: &AtomicBool) -> Result<usize> {
     ff::init()?;
     let mut ictx = format::input(&src_path)?;
     let v_index = ictx.streams().best(media::Type::Video)
@@ -226,15 +275,15 @@ fn extract_frames(src_path: &str, in_t: f64, out_t: f64, vf: &str, collector: Co
             bail!("cancelled");
         }
         decoder.send_packet(&packet)?;
-        done = drain(&mut decoder, &mut graph, tb, in_t_pts, in_t, out_t, &collector, &mut frame_index)?;
+        done = drain(&mut decoder, &mut graph, tb, in_t_pts, in_t, out_t, &collector, &mut frame_index, fps)?;
         if done { break; }
     }
     if !done {
         decoder.send_eof()?;
-        drain(&mut decoder, &mut graph, tb, in_t_pts, in_t, out_t, &collector, &mut frame_index)?;
+        drain(&mut decoder, &mut graph, tb, in_t_pts, in_t, out_t, &collector, &mut frame_index, fps)?;
     }
     graph.get("in").ok_or_else(|| anyhow!("filter graph missing 'in'"))?.source().flush()?;
-    push_filtered(&mut graph, &collector, &mut frame_index)?;
+    push_filtered(&mut graph, &collector, &mut frame_index, fps)?;
 
     Ok(frame_index)
 }
@@ -260,7 +309,7 @@ fn build_graph(decoder: &ff::decoder::Video, tb: Rational, spec: &str) -> Result
 #[allow(clippy::too_many_arguments)]
 fn drain(
     decoder: &mut ff::decoder::Video, graph: &mut ff::filter::Graph, tb: Rational, in_t_pts: i64,
-    in_t: f64, out_t: f64, collector: &Collector, frame_index: &mut usize,
+    in_t: f64, out_t: f64, collector: &Collector, frame_index: &mut usize, fps: f64,
 ) -> Result<bool> {
     let mut frame = frame::Video::empty();
     let mut done = false;
@@ -272,12 +321,12 @@ fn drain(
         if t < in_t - HEAD_EPS_SECS { continue; }
         frame.set_pts(Some(pts - in_t_pts));
         graph.get("in").ok_or_else(|| anyhow!("filter graph missing 'in'"))?.source().add(&frame)?;
-        push_filtered(graph, collector, frame_index)?;
+        push_filtered(graph, collector, frame_index, fps)?;
     }
     Ok(done)
 }
 
-fn push_filtered(graph: &mut ff::filter::Graph, collector: &Collector, frame_index: &mut usize) -> Result<()> {
+fn push_filtered(graph: &mut ff::filter::Graph, collector: &Collector, frame_index: &mut usize, fps: f64) -> Result<()> {
     let mut filtered = frame::Video::empty();
     while graph.get("out").unwrap().sink().frame(&mut filtered).is_ok() {
         let (w, h) = (filtered.width() as usize, filtered.height() as usize);
@@ -289,7 +338,7 @@ fn push_filtered(graph: &mut ff::filter::Graph, collector: &Collector, frame_ind
             pixels.extend(row_bytes.as_chunks::<4>().0.iter().map(|c| RGBA8::new(c[0], c[1], c[2], c[3])));
         }
         let img = ImgVec::new(pixels, w, h);
-        let pts = *frame_index as f64 / GIF_FPS;
+        let pts = *frame_index as f64 / fps;
         if collector.add_frame_rgba(*frame_index, img, pts).is_err() {
             break;
         }
