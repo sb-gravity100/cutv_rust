@@ -307,15 +307,16 @@ fn cuvid_name(id: codec::Id) -> Option<&'static str> {
     }
 }
 
-/// Where NVDEC measurably beats CPU decode (PLAN.md Phase 18 numbers):
-/// HEVC/AV1/VP9 at any size, and H.264 above 1080p. 1080p H.264 stays on
-/// the CPU (17e: cuvid was ~2x slower there). That is the Preferences
+/// Where NVDEC measurably beats CPU decode (PLAN.md Phase 18d numbers):
+/// HEVC/AV1/VP9. H.264 stays on the CPU at every size: 17e measured cuvid
+/// ~2x slower at 1080p, and 18d measured no proxy-build gain and worse 4x
+/// playback at 4K. That is the Preferences
 /// "Auto" setting; "On" uses NVDEC for every codec it supports, "Off" never.
 pub fn hw_decode_wanted(id: codec::Id, w: u32, h: u32) -> bool {
     match HW_FORCE.load(std::sync::atomic::Ordering::Relaxed) {
         2 => false,
         1 => cuvid_name(id).is_some(),
-        _ => cuvid_name(id).is_some() && (id != codec::Id::H264 || w as u64 * h as u64 > 1920 * 1088),
+        _ => cuvid_name(id).is_some() && id != codec::Id::H264 && w as u64 * h as u64 > 0,
     }
 }
 
