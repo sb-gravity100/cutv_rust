@@ -217,23 +217,23 @@ See PLAN.md "Migration to GPUI + ffmpeg-next playback".
 ## Phase 16 — side-panel layout + QoL (target v0.3.0, 2026-12-20)
 
 Layout (SB chose "side panel"):
-- [ ] 16a Left column: video, then timeline + thumbnails, then transport row. Right panel (fixed ~300 px, collapsible with Tab): sections **Trim** (IN/OUT timecodes, set/jump/clear, duration), **Speed** (log slider, keep pitch, reset), **Crop** (toggle, W×H readout, aspect presets, reset), **Export** (normalize, resolution, framerate, bitrate — replaces the modal), then big CUT / GIF buttons. Status bar along the bottom. No popups.
+- [x] 16a Left column: video, then timeline + thumbnails, then transport row. Right panel (fixed ~300 px, collapsible with Tab): sections **Trim** (IN/OUT timecodes, set/jump/clear, duration), **Speed** (log slider, keep pitch, reset), **Crop** (toggle, W×H readout, aspect presets, reset), **Export** (normalize, resolution, framerate, bitrate — replaces the modal), then big CUT / GIF buttons. Status bar along the bottom. No popups.
 
 QoL picked by SB:
-- [ ] 16b Hover tooltips on every control, showing its shortcut; `?` / F1 overlay listing all shortcuts.
-- [ ] 16c Remember settings between runs (`%APPDATA%\cutv\settings.json`): export options, speed, keep pitch, mute, volume, panel collapsed, window size.
-- [ ] 16d Recent files (last 10, in the Open menu and on an empty-state screen) + "Show in folder" after an export finishes.
-- [ ] 16e Trim helpers: jump to IN/OUT (Shift+I / Shift+O), play IN→OUT only (P), loop the range (L), ±1 s / ±5 s nudges (Shift/Ctrl+←→), volume slider (↑/↓).
+- [x] 16b Hover tooltips on every control, showing its shortcut; `?` / F1 overlay listing all shortcuts.
+- [x] 16c Remember settings between runs (`%APPDATA%\cutv\settings.json`): export options, speed, keep pitch, mute, volume, panel collapsed, window size.
+- [x] 16d Recent files (last 10, in the Open ▾ menu; empty-state screen skipped — the app never runs without a video) + "Show in folder" after an export finishes.
+- [x] 16e Trim helpers: jump to IN/OUT (Shift+I / Shift+O), play IN→OUT only (P), loop the range (L), ±1 s / ±5 s nudges (Shift/Ctrl+←→), volume slider (↑/↓).
 
 QoL brainstormed by Claude (included; SB can strike any):
-- [ ] 16f Click a timecode to type an exact time (needs a minimal text field: GPUI has none built in, so a small custom one).
-- [ ] 16g Crop aspect-ratio presets (free, 16:9, 9:16, 1:1, 4:3) and Shift-drag to keep the ratio.
-- [ ] 16h Export queue / history: exports listed in the panel with progress, cancel and "show in folder".
-- [ ] 16i Output naming: editable filename template (`{stem}_cut_{ts}`) and an output folder picker (default: next to the source).
-- [ ] 16j Timeline zoom (Ctrl+wheel) and hover preview of the thumbnail under the cursor.
-- [ ] 16k Toast notifications for export done/failed instead of only the status bar.
-- [ ] 16l Estimated output size and duration shown under the Export section.
-- [ ] 16m Clear-IN/OUT (Backspace) and a warning before quitting while an export is running.
+- [x] 16f Click a timecode to type an exact time (needs a minimal text field: GPUI has none built in, so a small custom one).
+- [x] 16g Crop aspect-ratio presets (free, 16:9, 9:16, 1:1, 4:3) and Shift-drag to keep the ratio.
+- [x] 16h Export history (single export at a time kept; no multi-job queue): exports listed in the panel with progress, cancel and "show in folder".
+- [x] 16i Output naming: editable filename template (`{stem}_cut_{ts}`) and an output folder picker (default: next to the source).
+- [x] 16j Timeline zoom (Ctrl+wheel) and hover preview of the thumbnail under the cursor.
+- [x] 16k Toast notifications for export done/failed instead of only the status bar.
+- [x] 16l Estimated output size and duration shown under the Export section.
+- [x] 16m Clear-IN/OUT (Backspace) and a warning before quitting while an export is running.
 
 Before starting: 15d (manual playback/seek/export check of the merged GPUI + ffmpeg-next build) and 15e (docs) are still open.
 
