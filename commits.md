@@ -1,3 +1,11 @@
+### `7d00baf` · 2026-12-21 · feat(ui): replace emoji/symbol glyphs with embedded SVG icons (17j)
+- `assets/icons/*.svg`
+- `src/icons.rs`
+- `src/main.rs`
+- `src/app.rs`
+- `PHASES.md`
+- `FILE_INDEX.md`
+
 ### `39297a7` · 2026-12-21 · fix(ui): keep thumbnail aspect ratio (17h), pin CUT/GIF to panel footer (17i)
 - `src/app.rs`
 - `src/thumbs.rs`
