@@ -30,6 +30,7 @@ use log::{debug, info, trace, warn};
 
 use crate::crop::{self, CropRect, Handle as CropHandle, Pt, Rf};
 use crate::gif::{self, GifOutcome};
+use crate::icons::icon;
 use crate::player::Player;
 use crate::proxy::spawn_proxy;
 use crate::settings::{self, Settings};
@@ -750,13 +751,13 @@ impl CutvApp {
 
     /// Clickable section header with a fold chevron (Phase 17g).
     fn section_hdr(&self, title: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
-        let chev = if self.is_folded(title) { "▸" } else { "▾" };
+        let chev = if self.is_folded(title) { "chevron-right" } else { "chevron-down" };
         div().id(SharedString::from(format!("sec_{title}"))).flex().items_center().gap(px(6.0))
             .pt(px(10.0)).pb(px(4.0)).cursor(CursorStyle::PointingHand)
             .text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(c(TXT_DIM))
             .hover(|s| s.text_color(c(TXT)))
             .tooltip(tip("Click to fold / unfold"))
-            .child(div().w(px(10.0)).child(chev))
+            .child(icon(chev, 12.0, c(TXT_DIM)))
             .child(title.to_uppercase())
             .on_click(cx.listener(move |this, _, _, cx| { this.toggle_section(title); cx.notify(); }))
     }
@@ -1512,6 +1513,16 @@ fn hsep() -> Div { div().h(px(1.0)).w_full().flex_none().bg(c(SEP_CLR)) }
 
 /// Plain dark button with a tooltip (16b). `fg` is the label colour.
 fn btn(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, fg: u32, h: f32, tooltip: &str) -> Stateful<Div> {
+    btn_base(id, fg, h, tooltip).child(label.into())
+}
+
+/// Button with a leading SVG icon and an optional label (17j).
+fn ibtn(id: impl Into<gpui::ElementId>, icon_name: &str, label: &str, fg: u32, h: f32, tooltip: &str) -> Stateful<Div> {
+    let b = btn_base(id, fg, h, tooltip).gap(px(6.0)).child(icon(icon_name, 14.0, c(fg)));
+    if label.is_empty() { b } else { b.child(label.to_string()) }
+}
+
+fn btn_base(id: impl Into<gpui::ElementId>, fg: u32, h: f32, tooltip: &str) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -1527,7 +1538,6 @@ fn btn(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, fg: u32, 
         .text_size(px(11.0))
         .text_color(c(fg))
         .tooltip(tip(tooltip.to_string()))
-        .child(label.into())
 }
 
 /// Selectable option chip.
@@ -1543,6 +1553,12 @@ fn chip(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>, selected
         .text_size(px(12.0))
         .text_color(c(TXT))
         .child(label.into())
+}
+
+/// Chip with a leading SVG icon and an optional label (17j).
+fn ichip(id: impl Into<gpui::ElementId>, icon_name: &str, label: &str, selected: bool) -> Stateful<Div> {
+    let ch = chip(id, SharedString::default(), selected).flex().items_center().gap(px(5.0)).child(icon(icon_name, 12.0, c(TXT)));
+    if label.is_empty() { ch } else { ch.child(label.to_string()) }
 }
 
 fn checkbox(id: &'static str, label: &'static str, on: bool, tooltip: &str) -> Stateful<Div> {
@@ -1611,7 +1627,7 @@ impl CutvApp {
                     this.commit_edit();
                     cx.notify();
                 }))
-                .child(format!("{}▏", e.buf))
+                .child(e.buf.clone()).child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(c(TXT)))
                 .into_any_element();
         }
         let hint = if target == EditTarget::Template { "Click to edit the name template" } else { "Click to type an exact time" };
@@ -1796,14 +1812,14 @@ impl CutvApp {
 
     fn render_transport(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let playing = !self.player.paused;
-        let (mute_lbl, mute_fg) = if self.muted { ("🔇", C_OUT) } else { ("🔊", TXT) };
+        let (mute_lbl, mute_fg) = if self.muted { ("volume-mute", C_OUT) } else { ("volume", TXT) };
         let vol_frac = if self.muted { 0.0 } else { self.volume };
         let vb = self.vol_bounds.clone();
 
         let open = div().flex().items_center().gap(px(1.0))
-            .child(btn("t_open", "📂 Open", TXT, 32.0, "Open a video (or drop one on the window)")
+            .child(ibtn("t_open", "folder-open", "Open", TXT, 32.0, "Open a video (or drop one on the window)")
                 .on_click(cx.listener(|this, _, window, cx| { debug!("Open clicked"); this.open_video(window); cx.notify(); })))
-            .child(btn("t_recent", "▾", TXT, 32.0, "Recent files").px(px(6.0))
+            .child(ibtn("t_recent", "chevron-down", "", TXT, 32.0, "Recent files").px(px(6.0))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.recent_open = !this.recent_open;
                     debug!("recent menu -> {}", this.recent_open);
@@ -1811,32 +1827,32 @@ impl CutvApp {
                 })));
 
         let center = div().flex().items_center().gap(px(4.0))
-            .child(btn("t_start", "|◀", TXT, 32.0, "Go to start").on_click(cx.listener(|this, _, _, cx| {
+            .child(ibtn("t_start", "skip-start", "", TXT, 32.0, "Go to start").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: to start"); this.seek(0.0); cx.notify();
             })))
-            .child(btn("t_back5", "◀◀", TXT, 32.0, "Back 5 s  (←)").on_click(cx.listener(|this, _, _, cx| {
+            .child(ibtn("t_back5", "rewind", "", TXT, 32.0, "Back 5 s  (←)").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: -5s"); this.nudge(-5.0); cx.notify();
             })))
-            .child(btn("t_back1", "◀ 1f", TXT, 32.0, "Previous frame  (,  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(ibtn("t_back1", "step-back", "1f", TXT, 32.0, "Previous frame  (,  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 debug!("transport: -1f pressed"); this.btn_hold_dir = -1; cx.notify();
             })))
             .child(
-                btn("t_play", if playing { "⏸  Pause" } else { "▶  Play" }, TXT, 32.0, "Play / pause  (Space)")
+                ibtn("t_play", if playing { "pause" } else { "play" }, if playing { "Pause" } else { "Play" }, TXT, 32.0, "Play / pause  (Space)")
                     .w(px(88.0)).text_size(px(13.0)).font_weight(FontWeight::BOLD)
                     .on_click(cx.listener(|this, _, _, cx| { this.toggle_play(); cx.notify(); })),
             )
-            .child(btn("t_fwd1", "1f ▶", TXT, 32.0, "Next frame  (.  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .child(ibtn("t_fwd1", "step-forward", "1f", TXT, 32.0, "Next frame  (.  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 debug!("transport: +1f pressed"); this.btn_hold_dir = 1; cx.notify();
             })))
-            .child(btn("t_fwd5", "▶▶", TXT, 32.0, "Forward 5 s  (→)").on_click(cx.listener(|this, _, _, cx| {
+            .child(ibtn("t_fwd5", "fast-forward", "", TXT, 32.0, "Forward 5 s  (→)").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: +5s"); this.nudge(5.0); cx.notify();
             })))
-            .child(btn("t_end", "▶|", TXT, 32.0, "Go to end").on_click(cx.listener(|this, _, _, cx| {
+            .child(ibtn("t_end", "skip-end", "", TXT, 32.0, "Go to end").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: to end"); let d = this.duration; this.seek(d); cx.notify();
             })));
 
         let right = div().flex().items_center().gap(px(4.0))
-            .child(btn("t_mute", mute_lbl, mute_fg, 32.0, "Mute  (M)")
+            .child(ibtn("t_mute", mute_lbl, "", mute_fg, 32.0, "Mute  (M)")
                 .on_click(cx.listener(|this, _, _, cx| { this.toggle_mute(); cx.notify(); })))
             .child(div().id("vol").w(px(80.0)).h(px(20.0)).cursor(CursorStyle::PointingHand)
                 .tooltip(tip(format!("Volume {:.0}%  (↑ / ↓)", self.volume * 100.0)))
@@ -1849,7 +1865,7 @@ impl CutvApp {
                 .child(slider(vb, vol_frac)))
             .child(btn("t_help", "?", TXT, 32.0, "Keyboard shortcuts  (? / F1)")
                 .on_click(cx.listener(|this, _, _, cx| { debug!("help button"); this.help_open = true; cx.notify(); })))
-            .child(btn("t_panel", if self.panel_collapsed { "◀ Panel" } else { "Panel ▶" }, TXT_DIM, 32.0, "Show / hide the side panel  (Tab)")
+            .child(ibtn("t_panel", if self.panel_collapsed { "panel-left" } else { "panel-right" }, "Panel", TXT_DIM, 32.0, "Show / hide the side panel  (Tab)")
                 .on_click(cx.listener(|this, _, _, cx| { this.toggle_panel(); cx.notify(); })));
 
         div()
@@ -1898,7 +1914,7 @@ impl CutvApp {
         let size_lbl = |s: String| div().text_size(px(11.0)).text_color(c(TXT_DIM)).font_family(MONO).child(s);
         div().pt(px(8.0)).flex().gap(px(6.0))
                 .child(div().flex_1().flex().flex_col().gap(px(2.0))
-                    .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
+                    .child(ibtn("cut", "scissors", "CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
                         .bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
                         .text_size(px(14.0)).font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
@@ -1929,8 +1945,8 @@ impl CutvApp {
                 .child(btn("p_to", "To end", TXT_DIM, 22.0, "Move OUT to the end").on_click(cx.listener(|this, _, _, cx| { this.cut_to_end(); cx.notify(); })))
                 .child(btn("p_clear", "Clear", TXT_DIM, 22.0, "Clear IN/OUT  (Backspace)").on_click(cx.listener(|this, _, _, cx| { this.clear_in_out(); cx.notify(); }))))
             .child(row()
-                .child(btn("p_play_range", "▶ Play IN→OUT", TXT, 22.0, "Play the selection once  (P)").on_click(cx.listener(|this, _, _, cx| { this.play_in_out(); cx.notify(); })))
-                .child(chip("p_loop", "⟳ Loop", self.loop_range).tooltip(tip("Loop the selection  (L)"))
+                .child(ibtn("p_play_range", "play", "Play IN-OUT", TXT, 22.0, "Play the selection once  (P)").on_click(cx.listener(|this, _, _, cx| { this.play_in_out(); cx.notify(); })))
+                .child(ichip("p_loop", "loop", "Loop", self.loop_range).tooltip(tip("Loop the selection  (L)"))
                     .on_click(cx.listener(|this, _, _, cx| { this.toggle_loop(); cx.notify(); }))))
     }
 
@@ -2019,9 +2035,9 @@ impl CutvApp {
                 })
             };
             br = br
-                .child(chip("br_dec", "−", false).on_click(set(step(-500))))
+                .child(ichip("br_dec", "minus", "", false).on_click(set(step(-500))))
                 .child(div().font_family(MONO).text_size(px(12.0)).child(format!("{b} kbps")))
-                .child(chip("br_inc", "+", false).on_click(set(step(500))));
+                .child(ichip("br_inc", "plus", "", false).on_click(set(step(500))));
         }
 
         let folder = match &self.settings.out_dir {
@@ -2054,7 +2070,7 @@ impl CutvApp {
                     }
                     cx.notify();
                 })))
-                .child(btn("out_dir_reset", "↺", TXT_DIM, 22.0, "Save next to the source file").on_click(cx.listener(|this, _, _, cx| {
+                .child(ibtn("out_dir_reset", "reset", "", TXT_DIM, 22.0, "Save next to the source file").on_click(cx.listener(|this, _, _, cx| {
                     debug!("output folder reset to source folder");
                     this.settings.out_dir = None;
                     this.mark_settings();
@@ -2094,9 +2110,9 @@ impl CutvApp {
         }
         let q = |d: i32| -> Box<dyn Fn(&mut G)> { Box::new(move |g: &mut G| g.quality = (g.quality as i32 + d).clamp(1, 100) as u8) };
         let qr = row()
-            .child(chip("gq_dec", "−", false).on_click(set(q(-5))))
+            .child(ichip("gq_dec", "minus", "", false).on_click(set(q(-5))))
             .child(div().font_family(MONO).text_size(px(12.0)).child(format!("{}", g.quality)))
-            .child(chip("gq_inc", "+", false).on_click(set(q(5))));
+            .child(ichip("gq_inc", "plus", "", false).on_click(set(q(5))));
         div().flex().flex_col().gap(px(6.0))
             .child(label("Width (px, never upscaled)")).child(wr)
             .child(label("Framerate")).child(fr)

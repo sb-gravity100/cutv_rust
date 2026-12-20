@@ -12,6 +12,7 @@ mod app;
 mod crop;
 mod export;
 mod gif;
+mod icons;
 mod player;
 mod probe;
 mod proxy;
@@ -116,7 +117,7 @@ fn main() -> Result<()> {
         _ => (dw as f32 + 300.0, dh as f32 + 255.0),
     };
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(icons::Assets).run(move |cx: &mut App| {
         debug!("gpui app launched");
         // Restore size = the probed display size; the window opens maximized
         // (same as the egui build's post-launch Maximized command).
