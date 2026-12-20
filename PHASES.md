@@ -260,6 +260,7 @@ SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
 - [ ] 18c Long files (1-3 h+): the proxy is built in time-ordered segments, and each finished segment is usable at once (the player switches per segment, or reads a growing fragmented MP4), so the start is scrubbable within seconds. Thumbnails and the filmstrip cache load lazily around the view when zoomed. The cache key stays a bounded sample (no full-file read).
 - [ ] 18d 4K / high-bitrate sources: decode at reduced resolution where possible (H.264/HEVC `lowres` is not supported; use NVDEC/D3D11VA hardware decode with GPU scaling for HEVC/AV1/4K, where it beats the CPU unlike the 1080p H.264 case in 17e); live frames capped to the display size; measure 4K HEVC and 4K H.264 samples before and after.
 - [ ] 18e Benchmarks: extend `examples/proxy_bench.rs` / `player_check.rs` with a long-file and a 4K case (generated test clips if no real ones), recorded in PLAN.md.
+- [ ] 18f I / O at the hover line: while the pointer hovers the timeline or the minimap (a hover line is shown), I / O set IN / OUT at the hover position instead of the playhead; with no hover they keep using the playhead. IN <= OUT handling unchanged. Tooltips and the shortcut overlay say "at the hover line, else the playhead".
 
 ## Deferred (not scheduled)
 
