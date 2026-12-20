@@ -248,7 +248,7 @@ SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
 - [x] 17e Scrub proxy build is still too slow for SB (~31 s for the 296 s sample). Measure decode vs scale vs encode time. Candidates: hardware decode (d3d11va/cuda via ffmpeg-next hw device), NVENC p1/fastest preset, GPU or fast-bilinear scaling, more decode threads; build in time-ordered chunks so the start of the video is scrubbable first. Target: at least 3x faster.
 - [x] 17f Thumbnail strip is too slow. Seek to the nearest keyframe and decode only that frame (no decode-forward), `skip_frame=nonkey`, parallel workers, show each thumb as it lands. Target: the full strip in under ~1 s on the sample.
   - Done 2026-12-21: proxy 20.5 s → 11.7 s on sample.mp4 (1.75x; CPU decode-bound, 3x not reached — HW decode measured slower here), thumbs 11.8 s → 0.08–0.10 s. Numbers in PLAN.md Phase 17.
-- [ ] 17g Side-panel sections (Trim, Speed, Crop, Export, GIF, export list) are foldable: click the header (chevron ▸/▾) to collapse or expand; fold state is saved in settings.json.
+- [x] 17g Side-panel sections (Trim, Speed, Crop, Export, GIF, export list) are foldable: click the header (chevron ▸/▾) to collapse or expand; fold state is saved in settings.json.
 
 ## Deferred (not scheduled)
 

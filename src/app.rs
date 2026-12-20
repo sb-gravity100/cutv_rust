@@ -232,6 +232,7 @@ pub struct CutvApp {
 
     edit: Option<Edit>,
     panel_collapsed: bool,
+    folded: Vec<String>,
     help_open: bool,
     recent_open: bool,
     quit_confirm: bool,
@@ -326,6 +327,7 @@ impl CutvApp {
             keep_pitch: st.keep_pitch,
             export_opts: st.export_opts(),
             panel_collapsed: st.panel_collapsed,
+            folded: st.folded_sections.clone(),
             settings: st,
             settings_dirty: false,
             loop_range: false,
@@ -386,6 +388,7 @@ impl CutvApp {
         s.muted = self.muted;
         s.volume = self.volume;
         s.panel_collapsed = self.panel_collapsed;
+        s.folded_sections = self.folded.clone();
         s.set_export_opts(self.export_opts);
         settings::save(s);
         self.settings_dirty = false;
@@ -728,6 +731,39 @@ impl CutvApp {
         self.player.set_keep_pitch(keep);
         self.status = if keep { "Keep pitch: on".into() } else { "Keep pitch: off — pitch will shift with speed".into() };
         self.mark_settings();
+    }
+
+    fn is_folded(&self, title: &str) -> bool { self.folded.iter().any(|t| t == title) }
+
+    fn toggle_section(&mut self, title: &'static str) {
+        if let Some(i) = self.folded.iter().position(|t| t == title) {
+            self.folded.remove(i);
+            debug!("section {title} expanded");
+        } else {
+            self.folded.push(title.to_string());
+            debug!("section {title} folded");
+        }
+        self.mark_settings();
+    }
+
+    /// Clickable section header with a fold chevron (Phase 17g).
+    fn section_hdr(&self, title: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let chev = if self.is_folded(title) { "▸" } else { "▾" };
+        div().id(SharedString::from(format!("sec_{title}"))).flex().items_center().gap(px(6.0))
+            .pt(px(10.0)).pb(px(4.0)).cursor(CursorStyle::PointingHand)
+            .text_size(px(11.0)).font_weight(FontWeight::BOLD).text_color(c(TXT_DIM))
+            .hover(|s| s.text_color(c(TXT)))
+            .tooltip(tip("Click to fold / unfold"))
+            .child(div().w(px(10.0)).child(chev))
+            .child(title.to_uppercase())
+            .on_click(cx.listener(move |this, _, _, cx| { this.toggle_section(title); cx.notify(); }))
+    }
+
+    /// Header plus body, or the header alone when folded.
+    fn foldable(&self, title: &'static str, body: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let hdr = self.section_hdr(title, cx);
+        if self.is_folded(title) { return div().child(hdr).into_any_element(); }
+        div().flex().flex_col().child(hdr).child(body).into_any_element()
     }
 
     fn toggle_panel(&mut self) {
@@ -1516,11 +1552,6 @@ fn checkbox(id: &'static str, label: &'static str, on: bool, tooltip: &str) -> S
         .child(label)
 }
 
-fn section(title: &'static str) -> Div {
-    div().pt(px(10.0)).pb(px(4.0)).text_size(px(11.0)).font_weight(FontWeight::BOLD)
-        .text_color(c(TXT_DIM)).child(title.to_uppercase())
-}
-
 fn row() -> Div { div().flex().items_center().gap(px(6.0)).flex_wrap() }
 
 #[allow(clippy::too_many_arguments)]
@@ -1842,17 +1873,16 @@ impl CutvApp {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(self.render_trim(cx))
-            .child(self.render_speed(cx))
-            .child(self.render_crop(cx))
-            .child(self.render_export(cx))
+            .child({ let b = self.render_trim(cx).into_any_element(); self.foldable("Trim", b, cx) })
+            .child({ let b = self.render_speed(cx).into_any_element(); self.foldable("Speed", b, cx) })
+            .child({ let b = self.render_crop(cx).into_any_element(); self.foldable("Crop", b, cx) })
+            .child({ let b = self.render_export(cx).into_any_element(); self.foldable("Export", b, cx) })
             .child(self.render_jobs(cx))
     }
 
     fn render_trim(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let len = (self.out_t - self.in_t).max(0.0);
         div().flex().flex_col().gap(px(4.0))
-            .child(section("Trim"))
             .child(row()
                 .child(div().w(px(30.0)).text_size(px(12.0)).text_color(c(C_IN)).child("IN"))
                 .child(self.field("p_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx))
@@ -1878,7 +1908,6 @@ impl CutvApp {
         let frac = ((self.speed / SPEED_MIN).ln() / (SPEED_MAX / SPEED_MIN).ln()).clamp(0.0, 1.0) as f32;
         let sb = self.slider_bounds.clone();
         div().flex().flex_col().gap(px(6.0))
-            .child(section("Speed"))
             .child(div().flex().items_center().gap(px(8.0))
                 .child(div().id("speed_slider").h(px(20.0)).flex_1().cursor(CursorStyle::PointingHand)
                     .tooltip(tip("Playback and export speed, 0.1× – 10×"))
@@ -1908,7 +1937,6 @@ impl CutvApp {
                 .on_click(cx.listener(move |this, _, _, cx| { this.set_crop_aspect(a); cx.notify(); })));
         }
         div().flex().flex_col().gap(px(6.0))
-            .child(section("Crop"))
             .child(row()
                 .child(chip("crop_toggle", if self.crop_mode { "Editing crop" } else { "Edit crop" }, self.crop_mode)
                     .tooltip(tip("Show the crop box on the video to drag / resize it"))
@@ -1977,7 +2005,6 @@ impl CutvApp {
         let size_lbl = |s: String| div().text_size(px(11.0)).text_color(c(TXT_DIM)).font_family(MONO).child(s);
 
         div().flex().flex_col().gap(px(6.0))
-            .child(section("Export"))
             .child(checkbox("normalize", "Normalize (H.264 + AAC .mp4)", o.normalize,
                     "On: always H.264/AAC in .mp4, plays everywhere. Off: keep the source codec and container.")
                 .on_click(set(Box::new(|o| o.normalize = !o.normalize))))
@@ -2010,7 +2037,7 @@ impl CutvApp {
             .child(row()
                 .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
                     .on_click(set(Box::new(|o| *o = Default::default())))))
-            .child(self.render_gif_opts(cx))
+            .child({ let b = self.render_gif_opts(cx).into_any_element(); self.foldable("GIF", b, cx) })
             .child(div().pt(px(8.0)).flex().gap(px(6.0))
                 .child(div().flex_1().flex().flex_col().gap(px(2.0))
                     .child(btn("cut", "✂  CUT", 0x111111, 40.0, "Export IN → OUT as video  (Enter)")
@@ -2056,7 +2083,6 @@ impl CutvApp {
             .child(div().font_family(MONO).text_size(px(12.0)).child(format!("{}", g.quality)))
             .child(chip("gq_inc", "+", false).on_click(set(q(5))));
         div().flex().flex_col().gap(px(6.0))
-            .child(section("GIF"))
             .child(label("Width (px, never upscaled)")).child(wr)
             .child(label("Framerate")).child(fr)
             .child(label("Quality (1–100)")).child(qr)
@@ -2070,7 +2096,8 @@ impl CutvApp {
 
     fn render_jobs(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.jobs.is_empty() { return div().into_any_element(); }
-        let mut list = div().flex().flex_col().gap(px(6.0)).child(section("Exports"));
+        if self.is_folded("Exports") { return self.section_hdr("Exports", cx).into_any_element(); }
+        let mut list = div().flex().flex_col().gap(px(6.0)).child(self.section_hdr("Exports", cx));
         for (i, j) in self.jobs.iter().enumerate() {
             let (state, col) = match &j.state {
                 JobState::Running => (format!("{:.0}%", self.cut_progress * 100.0), TXT),

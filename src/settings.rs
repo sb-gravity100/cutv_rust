@@ -24,6 +24,8 @@ pub struct Settings {
     pub muted: bool,
     pub volume: f32,
     pub panel_collapsed: bool,
+    /// Side-panel sections the user folded (by title), Phase 17g.
+    pub folded_sections: Vec<String>,
     pub window_w: Option<f32>,
     pub window_h: Option<f32>,
     pub recent: Vec<String>,
@@ -47,6 +49,7 @@ impl Default for Settings {
             muted: false,
             volume: 1.0,
             panel_collapsed: false,
+            folded_sections: Vec::new(),
             window_w: None,
             window_h: None,
             recent: Vec::new(),
