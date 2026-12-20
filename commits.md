@@ -1,3 +1,7 @@
+### `c6b0222` · 2026-12-21 · chore: release v0.3.1
+- `Cargo.toml`
+- `Cargo.lock`
+
 ### `02431f0` · 2026-12-21 · test: add export_check smoke-test example
 - `examples/export_check.rs`
 
