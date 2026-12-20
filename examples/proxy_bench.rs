@@ -32,6 +32,12 @@ fn main() {
             std::thread::sleep(Duration::from_millis(1));
         }
         println!("thumbs: {} in {:?} (first after {:?})", h.lock().unwrap().len(), t0.elapsed(), first.lock().unwrap());
+        // Content sanity: a blank/garbage decode shows up as a flat image.
+        for td in h.lock().unwrap().iter() {
+            let px = td.bgra.chunks(4).map(|p| p[1] as u32);
+            let (mn, mx) = px.fold((255, 0), |(a, b), v| (a.min(v), b.max(v)));
+            if mx - mn < 8 { println!("  thumb t={:.1} looks flat (G {mn}..{mx})", td.t); }
+        }
     }
 
     if !has("--no-proxy") {
