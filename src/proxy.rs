@@ -76,15 +76,22 @@ const PROXY_GOP: u32 = 8;
 /// scaled down to fit this box (Phase 17a): decode + BGRA conversion cost
 /// scales with pixel count, and a 2340x1080 proxy measured ~60 frames/s
 /// decode+convert throughput, which capped 2x+ playback and scrub rate.
-pub const PROXY_MAX_W: u32 = 1280;
 pub const PROXY_MAX_H: u32 = 720;
+/// Height cap chosen in Preferences (18i): 540 / 720 / 1080; width is 16:9 of it.
+static MAX_H: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(PROXY_MAX_H);
+pub fn set_max_height(h: u32) {
+    debug!("scrub proxy: max height -> {h}");
+    MAX_H.store(h.max(144), std::sync::atomic::Ordering::Relaxed);
+}
+fn max_h() -> u32 { MAX_H.load(std::sync::atomic::Ordering::Relaxed) }
 /// Bumped whenever the proxy's format changes, so stale cached proxies
 /// (e.g. pre-17a full-resolution ones) are not reused.
 const PROXY_FORMAT_VERSION: u32 = 3;
 
-/// Output size: fit inside PROXY_MAX_W x PROXY_MAX_H, never upscale, even dims.
+/// Output size: fit inside 16:9 x max_h() (default 1280x720), never upscale, even dims.
 fn proxy_dims(w: u32, h: u32) -> (u32, u32) {
-    let s = (PROXY_MAX_W as f64 / w as f64).min(PROXY_MAX_H as f64 / h as f64).min(1.0);
+    let (mw, mh) = (max_h() * 16 / 9, max_h());
+    let s = (mw as f64 / w as f64).min(mh as f64 / h as f64).min(1.0);
     let ev = |v: f64| ((v.round() as u32) & !1).max(2);
     (ev(w as f64 * s), ev(h as f64 * s))
 }
@@ -113,7 +120,7 @@ pub fn spawn_proxy(path: String, waker: crate::util::Waker) -> Arc<Mutex<Option<
             format!("nohash_{}_{}", std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0))
         });
-        let out_path = std::env::temp_dir().join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{key}.mp4"));
+        let out_path = std::env::temp_dir().join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{}p_{key}.mp4", max_h()));
 
         if out_path.is_file() {
             debug!("scrub proxy: reusing cached proxy for {path} -> {out_path:?}");
