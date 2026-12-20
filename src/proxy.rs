@@ -14,13 +14,15 @@
 // The transcode itself runs in-process via `ffmpeg-next` (same approach as
 // `export.rs`'s final cut), not a spawned `ffmpeg` subprocess.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use ffmpeg_next as ff;
@@ -78,7 +80,7 @@ pub const PROXY_MAX_W: u32 = 1280;
 pub const PROXY_MAX_H: u32 = 720;
 /// Bumped whenever the proxy's format changes, so stale cached proxies
 /// (e.g. pre-17a full-resolution ones) are not reused.
-const PROXY_FORMAT_VERSION: u32 = 2;
+const PROXY_FORMAT_VERSION: u32 = 3;
 
 /// Output size: fit inside PROXY_MAX_W x PROXY_MAX_H, never upscale, even dims.
 fn proxy_dims(w: u32, h: u32) -> (u32, u32) {
@@ -176,10 +178,30 @@ pub fn cleanup_all_proxies() {
     }
 }
 
+/// Per-stage wall time of one proxy transcode (Phase 17e measurement).
+/// Stages run on one thread, so they sum to roughly the total.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ProxyTimings {
+    pub demux: Duration,
+    pub v_decode: Duration,
+    pub v_scale: Duration,
+    pub v_encode: Duration,
+    pub audio: Duration,
+    pub total: Duration,
+    pub frames: u64,
+}
+
+/// Blocking transcode for benches (examples/proxy_bench.rs): same code path
+/// as `spawn_proxy`, no cache lookup.
+#[allow(dead_code)] // used by examples/proxy_bench.rs only
+pub fn build_proxy_blocking(src: &str, out: &std::path::Path, nvenc: bool) -> Result<ProxyTimings> {
+    run_transcode(src, out, nvenc)
+}
+
 struct VStream {
     decoder: ff::decoder::Video,
-    scaler: ff::software::scaling::Context,
-    encoder: ff::encoder::Video,
+    pool: ScalePool,
+    enc: EncThread,
     ost_index: usize,
     ost_time_base: Rational,
 }
@@ -196,8 +218,10 @@ struct AStream {
 /// speed, or trim (unlike `export.rs`'s `cut_video`, which needs all
 /// three). `try_nvenc=false` forces the CPU `libx264` path regardless of
 /// NVENC availability, so `spawn_proxy` can try both in sequence.
-fn run_transcode(src_path: &str, tmp_path: &std::path::Path, try_nvenc: bool) -> Result<()> {
+fn run_transcode(src_path: &str, tmp_path: &std::path::Path, try_nvenc: bool) -> Result<ProxyTimings> {
     ff::init()?;
+    let t_start = Instant::now();
+    let mut tm = ProxyTimings::default();
 
     let mut ictx = format::input(&src_path)?;
     let tmp_str = tmp_path.to_string_lossy().to_string();
@@ -214,10 +238,26 @@ fn run_transcode(src_path: &str, tmp_path: &std::path::Path, try_nvenc: bool) ->
         }
         None => None,
     };
+    // Phase 17e: AAC/MP3 audio (nearly every source) is stream-copied —
+    // re-encoding it to AAC took ~6 of the 20 s on the sample. Anything else
+    // (Opus in WebM, PCM, ...) still goes through the AAC re-encode.
+    let mut audio_copy: Option<(usize, Rational, Rational)> = None;
     let mut audio = match a_index {
         Some(idx) => {
             let stream = ictx.stream(idx).ok_or_else(|| anyhow!("audio stream vanished"))?;
-            Some(new_astream(&stream, &mut octx, global_header)?)
+            let id = stream.parameters().id();
+            if matches!(id, codec::Id::AAC | codec::Id::MP3) {
+                let mut ost = octx.add_stream(ff::encoder::find(codec::Id::None))?;
+                ost.set_parameters(stream.parameters());
+                // Source container's codec tag may not be valid for mp4.
+                unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = 0; }
+                debug!("scrub proxy: copying {id:?} audio");
+                audio_copy = Some((ost.index(), stream.time_base(), stream.time_base()));
+                None
+            } else {
+                debug!("scrub proxy: re-encoding {id:?} audio to AAC");
+                Some(new_astream(&stream, &mut octx, global_header)?)
+            }
         }
         None => None,
     };
@@ -232,24 +272,46 @@ fn run_transcode(src_path: &str, tmp_path: &std::path::Path, try_nvenc: bool) ->
     if let Some(a) = &mut audio {
         a.ost_time_base = octx.stream(a.ost_index).ok_or_else(|| anyhow!("output audio stream missing"))?.time_base();
     }
+    if let Some((oi, _, otb)) = &mut audio_copy {
+        *otb = octx.stream(*oi).ok_or_else(|| anyhow!("output audio stream missing"))?.time_base();
+    }
 
-    for (stream, packet) in ictx.packets() {
+    let mut packets = ictx.packets();
+    loop {
+        let t = Instant::now();
+        let Some((stream, mut packet)) = packets.next() else { break };
+        tm.demux += t.elapsed();
         let idx = stream.index();
         if Some(idx) == v_index {
             let v = video.as_mut().unwrap();
+            let t = Instant::now();
             v.decoder.send_packet(&packet)?;
-            drain_video(v, &mut octx)?;
+            tm.v_decode += t.elapsed();
+            drain_video(v, &mut octx, &mut tm, false)?;
+        } else if Some(idx) == a_index && let Some((oi, itb, otb)) = audio_copy {
+            let t = Instant::now();
+            packet.set_stream(oi);
+            packet.set_position(-1);
+            packet.rescale_ts(itb, otb);
+            packet.write_interleaved(&mut octx)?;
+            tm.audio += t.elapsed();
         } else if Some(idx) == a_index && let Some(a) = audio.as_mut() {
+            let t = Instant::now();
             a.decoder.send_packet(&packet)?;
             drain_audio(a, &mut octx)?;
+            tm.audio += t.elapsed();
         }
     }
+    drop(packets);
 
     if let Some(v) = &mut video {
         v.decoder.send_eof()?;
-        drain_video(v, &mut octx)?;
-        v.encoder.send_eof()?;
-        drain_video_packets(&mut v.encoder, v.ost_index, v.ost_time_base, &mut octx)?;
+        drain_video(v, &mut octx, &mut tm, true)?;
+        let t = Instant::now();
+        for mut pkt in v.enc.finish()? {
+            write_video_packet(&mut pkt, v.enc.enc_tb, v.ost_index, v.ost_time_base, &mut octx)?;
+        }
+        tm.v_encode += t.elapsed();
     }
     if let Some(a) = &mut audio {
         a.decoder.send_eof()?;
@@ -265,7 +327,9 @@ fn run_transcode(src_path: &str, tmp_path: &std::path::Path, try_nvenc: bool) ->
     }
 
     octx.write_trailer()?;
-    Ok(())
+    tm.total = t_start.elapsed();
+    debug!("scrub proxy: timings {tm:?}");
+    Ok(tm)
 }
 
 fn new_vstream(
@@ -277,10 +341,7 @@ fn new_vstream(
     let decoder = dctx.decoder().video()?;
     let (ow, oh) = proxy_dims(decoder.width(), decoder.height());
     debug!("scrub proxy: {}x{} -> {ow}x{oh}", decoder.width(), decoder.height());
-    let scaler = ff::software::scaling::Context::get(
-        decoder.format(), decoder.width(), decoder.height(),
-        format::Pixel::YUV420P, ow, oh, ff::software::scaling::Flags::BILINEAR,
-    )?;
+    let pool = ScalePool::new(decoder.format(), decoder.width(), decoder.height(), ow, oh)?;
 
     let (name, mut opts): (&str, Dictionary) = if try_nvenc {
         let mut d = Dictionary::new();
@@ -323,7 +384,7 @@ fn new_vstream(
     ost.set_time_base(stream.time_base());
 
     Ok(VStream {
-        decoder, scaler, encoder,
+        decoder, pool, enc: EncThread::spawn(encoder),
         ost_index: ost.index(),
         ost_time_base: stream.time_base(), // corrected after write_header()
     })
@@ -407,32 +468,204 @@ fn build_audio_graph(decoder: &ff::decoder::Audio, tb: Rational, spec: &str) -> 
     Ok(graph)
 }
 
-fn drain_video(v: &mut VStream, octx: &mut format::context::Output) -> Result<()> {
-    let mut frame = frame::Video::empty();
-    let mut scaled = frame::Video::empty();
-    while v.decoder.receive_frame(&mut frame).is_ok() {
-        v.scaler.run(&frame, &mut scaled)?;
-        scaled.set_pts(frame.timestamp().or(frame.pts()));
-        v.encoder.send_frame(&scaled)?;
-        drain_video_packets(&mut v.encoder, v.ost_index, v.ost_time_base, octx)?;
+/// Scaling was 11 of the 20 s a single-threaded proxy build took on the
+/// 2340x1080 sample (Phase 17e), so it runs on a small worker pool: each
+/// worker owns its own swscale context, frames go out tagged with a sequence
+/// number and are re-ordered before encoding. At most `MAX_IN_FLIGHT` frames
+/// are queued so memory stays bounded.
+struct ScalePool {
+    tx: Option<mpsc::SyncSender<(u64, frame::Video)>>,
+    rx: mpsc::Receiver<(u64, Result<frame::Video, String>)>,
+    workers: Vec<thread::JoinHandle<()>>,
+    next_seq: u64,
+    next_out: u64,
+    ready: BTreeMap<u64, frame::Video>,
+}
+
+const MAX_IN_FLIGHT: u64 = 32;
+
+impl ScalePool {
+    fn new(fmt: format::Pixel, w: u32, h: u32, ow: u32, oh: u32) -> Result<Self> {
+        // Probe once on this thread so a bad format fails the transcode up front.
+        ff::software::scaling::Context::get(fmt, w, h, format::Pixel::YUV420P, ow, oh, SCALE_FLAGS)?;
+        let n = thread::available_parallelism().map(|n| n.get()).unwrap_or(4).div_ceil(2).clamp(2, 6);
+        debug!("scrub proxy: {n} scale workers");
+        let (tx, job_rx) = mpsc::sync_channel::<(u64, frame::Video)>(MAX_IN_FLIGHT as usize);
+        let job_rx = Arc::new(Mutex::new(job_rx));
+        let (out_tx, rx) = mpsc::channel();
+        let workers = (0..n).map(|_| {
+            let job_rx = job_rx.clone();
+            let out_tx = out_tx.clone();
+            thread::spawn(move || {
+                let mut sc = match ff::software::scaling::Context::get(fmt, w, h, format::Pixel::YUV420P, ow, oh, SCALE_FLAGS) {
+                    Ok(sc) => sc,
+                    Err(e) => { warn!("scrub proxy: scale worker init failed: {e}"); return; }
+                };
+                loop {
+                    let job = job_rx.lock().unwrap().recv();
+                    let Ok((seq, src)) = job else { break };
+                    let mut dst = frame::Video::empty();
+                    let r = sc.run(&src, &mut dst).map(|_| {
+                        dst.set_pts(src.timestamp().or(src.pts()));
+                        dst
+                    }).map_err(|e| e.to_string());
+                    if out_tx.send((seq, r)).is_err() { break; }
+                }
+            })
+        }).collect();
+        Ok(Self { tx: Some(tx), rx, workers, next_seq: 0, next_out: 0, ready: BTreeMap::new() })
+    }
+
+    fn submit(&mut self, f: frame::Video) -> Result<()> {
+        self.tx.as_ref().ok_or_else(|| anyhow!("scale pool closed"))?
+            .send((self.next_seq, f)).map_err(|_| anyhow!("scale workers died"))?;
+        self.next_seq += 1;
+        Ok(())
+    }
+
+    fn take(&mut self, (seq, r): (u64, Result<frame::Video, String>)) -> Result<()> {
+        self.ready.insert(seq, r.map_err(|e| anyhow!("scale failed: {e}"))?);
+        Ok(())
+    }
+
+    /// Collects finished frames; blocks only while too many are in flight
+    /// (or, with `all`, until every submitted frame is back).
+    fn collect(&mut self, all: bool) -> Result<Vec<frame::Video>> {
+        if all { self.tx = None; }
+        loop {
+            let outstanding = self.next_seq - self.next_out - self.ready.len() as u64;
+            if outstanding == 0 { break; }
+            if all || self.next_seq - self.next_out >= MAX_IN_FLIGHT {
+                let m = self.rx.recv().map_err(|_| anyhow!("scale workers died"))?;
+                self.take(m)?;
+                if !all { while let Ok(m) = self.rx.try_recv() { self.take(m)?; } break; }
+            } else {
+                match self.rx.try_recv() {
+                    Ok(m) => self.take(m)?,
+                    Err(_) => break,
+                }
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(f) = self.ready.remove(&self.next_out) {
+            out.push(f);
+            self.next_out += 1;
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for ScalePool {
+    fn drop(&mut self) {
+        self.tx = None;
+        for w in self.workers.drain(..) { let _ = w.join(); }
+    }
+}
+
+const SCALE_FLAGS: ff::software::scaling::Flags = ff::software::scaling::Flags::BILINEAR;
+
+fn drain_video(v: &mut VStream, octx: &mut format::context::Output, tm: &mut ProxyTimings, eof: bool) -> Result<()> {
+    loop {
+        let mut frame = frame::Video::empty();
+        let t = Instant::now();
+        let got = v.decoder.receive_frame(&mut frame).is_ok();
+        tm.v_decode += t.elapsed();
+        if !got { break; }
+        tm.frames += 1;
+        let t = Instant::now();
+        v.pool.submit(frame)?;
+        let done = v.pool.collect(false)?;
+        tm.v_scale += t.elapsed();
+        encode_scaled(v, done, octx, tm)?;
+    }
+    if eof {
+        let t = Instant::now();
+        let done = v.pool.collect(true)?;
+        tm.v_scale += t.elapsed();
+        encode_scaled(v, done, octx, tm)?;
     }
     Ok(())
 }
 
-fn drain_video_packets(
-    encoder: &mut ff::encoder::Video, ost_index: usize, ost_tb: Rational,
+fn encode_scaled(v: &mut VStream, frames: Vec<frame::Video>, octx: &mut format::context::Output, tm: &mut ProxyTimings) -> Result<()> {
+    let t = Instant::now();
+    for f in frames {
+        v.enc.send(f)?;
+    }
+    while let Ok(mut pkt) = v.enc.rx.try_recv() {
+        write_video_packet(&mut pkt, v.enc.enc_tb, v.ost_index, v.ost_time_base, octx)?;
+    }
+    tm.v_encode += t.elapsed();
+    Ok(())
+}
+
+/// NVENC/libx264 encode runs on its own thread (Phase 17e) so it overlaps
+/// decode instead of adding to it; packets come back to the demux thread,
+/// which owns the muxer (audio packets are written there too).
+struct EncThread {
+    tx: Option<mpsc::SyncSender<frame::Video>>,
+    rx: mpsc::Receiver<Packet>,
+    handle: Option<thread::JoinHandle<Result<(), String>>>,
+    enc_tb: Rational,
+}
+
+impl EncThread {
+    fn spawn(mut encoder: ff::encoder::Video) -> Self {
+        let enc_tb = encoder.time_base();
+        let (tx, frx) = mpsc::sync_channel::<frame::Video>(16);
+        let (ptx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || -> Result<(), String> {
+            let drain = |e: &mut ff::encoder::Video| {
+                let mut pkt = Packet::empty();
+                while e.receive_packet(&mut pkt).is_ok() {
+                    let _ = ptx.send(std::mem::replace(&mut pkt, Packet::empty()));
+                }
+            };
+            for f in frx {
+                encoder.send_frame(&f).map_err(|e| e.to_string())?;
+                drain(&mut encoder);
+            }
+            encoder.send_eof().map_err(|e| e.to_string())?;
+            drain(&mut encoder);
+            Ok(())
+        });
+        Self { tx: Some(tx), rx, handle: Some(handle), enc_tb }
+    }
+
+    fn send(&self, f: frame::Video) -> Result<()> {
+        self.tx.as_ref().ok_or_else(|| anyhow!("encoder closed"))?
+            .send(f).map_err(|_| anyhow!("encoder thread died"))
+    }
+
+    /// Flushes the encoder and returns every packet not yet collected.
+    fn finish(&mut self) -> Result<Vec<Packet>> {
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            h.join().map_err(|_| anyhow!("encoder thread panicked"))?
+                .map_err(|e| anyhow!("video encode failed: {e}"))?;
+        }
+        Ok(self.rx.try_iter().collect())
+    }
+}
+
+impl Drop for EncThread {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(h) = self.handle.take() { let _ = h.join(); }
+    }
+}
+
+fn write_video_packet(
+    pkt: &mut Packet, enc_tb: Rational, ost_index: usize, ost_tb: Rational,
     octx: &mut format::context::Output,
 ) -> Result<()> {
-    let mut pkt = Packet::empty();
-    while encoder.receive_packet(&mut pkt).is_ok() {
-        pkt.set_stream(ost_index);
-        // rescale from the ENCODER's own time_base (what receive_packet
-        // actually hands back), not the input stream's — see export.rs's
-        // drain_video_packets doc comment for the WebM-source bug that
-        // distinction caused on the audio side.
-        pkt.rescale_ts(encoder.time_base(), ost_tb);
-        pkt.write_interleaved(octx)?;
-    }
+    pkt.set_stream(ost_index);
+    // rescale from the ENCODER's own time_base (what receive_packet
+    // actually hands back), not the input stream's — see export.rs's
+    // drain_video_packets doc comment for the WebM-source bug that
+    // distinction caused on the audio side.
+    pkt.rescale_ts(enc_tb, ost_tb);
+    pkt.write_interleaved(octx)?;
     Ok(())
 }
 
