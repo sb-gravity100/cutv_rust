@@ -55,6 +55,19 @@ const VQ_HARD_CAP: usize = 64;
 const AQ_TARGET: f64 = 1.0;
 const AQ_LOW: f64 = 0.25;
 const AQ_HARD: f64 = 3.0;
+/// Frames are converted to BGRA at most this size (fit, never upscaled).
+/// Preview only; the scrub proxy is already 1280x720 (proxy.rs).
+const PREVIEW_MAX_W: u32 = 1920;
+const PREVIEW_MAX_H: u32 = 1080;
+/// Max time one fill pass may spend decoding before presenting (Phase 17b).
+const FILL_BUDGET: Duration = Duration::from_millis(12);
+/// During playback a late frame (clock already past it) is still converted
+/// if nothing was converted for this long, so the picture keeps moving
+/// even when decode can't keep up with the clock.
+const LATE_CONVERT_EVERY: Duration = Duration::from_millis(50);
+/// Playback publishes at most ~60 frames/s to the UI: above that every
+/// frame is an extra RenderImage upload the screen can't show.
+const MIN_PUBLISH_GAP: Duration = Duration::from_micros(16_000);
 
 enum Cmd {
     Play,
@@ -341,7 +354,12 @@ struct Decoder {
     scaler: Option<(scaling::Context, ff::format::Pixel, u32, u32)>,
     audio: Option<AudioPath>,
     eof: bool,
-    last: Option<QueuedFrame>, // most recent converted frame (seek-past-end fallback)
+    last: Option<QueuedFrame>, // most recent converted frame during a seek (seek-past-end fallback)
+    /// Playback only: frames with t < this are late (clock passed them).
+    late_before: Option<f64>,
+    last_convert: Instant,
+    /// skip_loop_filter currently enabled (fast-playback decode shortcut).
+    fast_decode: bool,
 }
 
 fn secs(ts: i64, tb: ff::Rational) -> f64 {
@@ -384,7 +402,11 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
         .ok_or_else(|| anyhow::anyhow!("no video stream"))?.index();
     let vs = ictx.stream(v_index).unwrap();
     let v_tb = vs.time_base();
-    let vdec = ff::codec::context::Context::from_parameters(vs.parameters())?.decoder().video()?;
+    let mut vctx = ff::codec::context::Context::from_parameters(vs.parameters())?;
+    // libavcodec defaults to 1 thread; frame+slice threading (count 0 =
+    // auto) was the single biggest decode-throughput win measured in 17b.
+    vctx.set_threading(ff::codec::threading::Config { kind: ff::codec::threading::Type::Frame, count: 0 });
+    let vdec = vctx.decoder().video()?;
     let container_dur = ictx.duration();
     if container_dur > 0 {
         ctx.ui.lock().unwrap().duration = container_dur as f64 / AV_TIME_BASE;
@@ -413,7 +435,10 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
     info!("decode: video {}x{} {:?} tb={v_tb} audio={} clock={}",
         vdec.width(), vdec.height(), vdec.format(), audio_clock, if audio_clock { "audio" } else { "wall" });
 
-    let mut d = Decoder { ictx, v_index, v_tb, vdec, scaler: None, audio, eof: false, last: None };
+    let mut d = Decoder {
+        ictx, v_index, v_tb, vdec, scaler: None, audio, eof: false, last: None,
+        late_before: None, last_convert: Instant::now(), fast_decode: false,
+    };
     let dev_rate = ctx.dev_rate.unwrap_or(48_000);
 
     let mut playing = false;
@@ -424,6 +449,7 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
     let mut wall_anchor_t = 0.0;
     let mut wall_anchor = Instant::now();
     let mut graph_dirty = false;
+    let mut last_publish = Instant::now() - MIN_PUBLISH_GAP;
 
     let clock = |playing: bool, wall_anchor_t: f64, wall_anchor: Instant, speed: f64| -> f64 {
         if audio_clock {
@@ -487,6 +513,7 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
                 graph_dirty = false;
             }
             vq.clear();
+            set_fast_decode(&mut d, false); // seeks land on exact, fully-filtered frames
             {
                 let mut a = ctx.audio.lock().unwrap();
                 a.reset(t);
@@ -524,7 +551,18 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
         }
 
         // ── Fill queues ──
+        // Late-frame handling (Phase 17b): frames the clock has already
+        // passed are dropped without BGRA conversion, and one fill pass is
+        // time-boxed so presentation is never starved by a long fill (at 4x
+        // the old loop decoded up to 64 full-res frames before presenting,
+        // which measured ~1 presented fps).
+        let fill_start = Instant::now();
+        let now0 = clock(playing, wall_anchor_t, wall_anchor, speed);
+        d.late_before = Some(now0);
+        let behind = vq.front().map_or(true, |f| f.t < now0);
+        set_fast_decode(&mut d, speed >= 2.0 && behind);
         loop {
+            if fill_start.elapsed() > FILL_BUDGET { break; }
             if d.eof { break; }
             let aq = ctx.audio.lock().unwrap().queue.len() as f64 / 2.0 / dev_rate as f64;
             let want = if audio_clock {
@@ -539,7 +577,12 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
                 break;
             }
             if ctx.latest_gen.load(Ordering::SeqCst) != epoch { break; }
+            // Drop queued frames the clock passed, keeping the newest one.
+            let now = clock(playing, wall_anchor_t, wall_anchor, speed);
+            d.late_before = Some(now);
+            while vq.len() > 1 && vq[1].t <= now { vq.pop_front(); }
         }
+        d.late_before = None;
         if d.eof && d.audio.is_some() {
             let mut a = ctx.audio.lock().unwrap();
             if !a.eof { debug!("decode: audio EOF; clock continues on silence"); a.eof = true; }
@@ -549,7 +592,8 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
         let now = clock(playing, wall_anchor_t, wall_anchor, speed);
         let mut chosen = None;
         let mut dropped = 0;
-        while vq.front().is_some_and(|f| f.t <= now) {
+        let can_publish = last_publish.elapsed() >= MIN_PUBLISH_GAP;
+        while can_publish && vq.front().is_some_and(|f| f.t <= now) {
             if chosen.is_some() { dropped += 1; }
             chosen = vq.pop_front();
         }
@@ -559,6 +603,7 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
             Some(f) => {
                 trace!("present: frame t={:.3} clock={now:.3}", f.t);
                 publish(&ctx, epoch, pos, f.frame);
+                last_publish = Instant::now();
             }
             None => {
                 let mut ui = ctx.ui.lock().unwrap();
@@ -681,20 +726,50 @@ fn drain_video(d: &mut Decoder, ctx: &DecodeCtx, vq: &mut VecDeque<QueuedFrame>,
                 continue;
             }
         }
+        if let Some(lb) = d.late_before {
+            if t + 1.0 / ctx.fps <= lb && d.last_convert.elapsed() < LATE_CONVERT_EVERY {
+                trace!("decode: late frame t={t:.3} < clock {lb:.3}; not converted");
+                continue;
+            }
+        }
         let frame = to_bgra(d, &f)?;
-        d.last = Some(QueuedFrame { t, frame: DecodedFrame { bgra: frame.bgra.clone(), w: frame.w, h: frame.h } });
+        d.last_convert = Instant::now();
+        // Seek fallback copy only during seeks (a per-frame full-size clone
+        // during playback was pure overhead).
+        if skip_before.is_some() {
+            d.last = Some(QueuedFrame { t, frame: DecodedFrame { bgra: frame.bgra.clone(), w: frame.w, h: frame.h } });
+        }
         vq.push_back(QueuedFrame { t, frame });
     }
     Ok(())
 }
 
+/// Toggles libavcodec's `skip_loop_filter` (deblocking off): a cheap,
+/// visually minor decode shortcut used only while playing at >= 2x and
+/// behind the clock. Never active during seeks/steps.
+fn set_fast_decode(d: &mut Decoder, on: bool) {
+    if d.fast_decode == on { return; }
+    d.fast_decode = on;
+    debug!("decode: fast decode (skip_loop_filter) {}", if on { "on" } else { "off" });
+    unsafe {
+        let p = d.vdec.as_mut_ptr();
+        (*p).skip_loop_filter = if on { ff::ffi::AVDiscard::AVDISCARD_ALL } else { ff::ffi::AVDiscard::AVDISCARD_DEFAULT };
+    }
+}
+
+fn preview_dims(w: u32, h: u32) -> (u32, u32) {
+    let s = (PREVIEW_MAX_W as f64 / w as f64).min(PREVIEW_MAX_H as f64 / h as f64).min(1.0);
+    (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1))
+}
+
 fn to_bgra(d: &mut Decoder, f: &frame::Video) -> anyhow::Result<DecodedFrame> {
-    let (fmt, w, h) = (f.format(), f.width(), f.height());
-    let stale = !matches!(&d.scaler, Some((_, sf, sw, sh)) if *sf == fmt && *sw == w && *sh == h);
+    let (fmt, sw0, sh0) = (f.format(), f.width(), f.height());
+    let (w, h) = preview_dims(sw0, sh0);
+    let stale = !matches!(&d.scaler, Some((_, sf, sw, sh)) if *sf == fmt && *sw == sw0 && *sh == sh0);
     if stale {
-        debug!("decode: (re)building scaler {fmt:?} {w}x{h} -> BGRA");
-        let s = scaling::Context::get(fmt, w, h, format::Pixel::BGRA, w, h, scaling::Flags::BILINEAR)?;
-        d.scaler = Some((s, fmt, w, h));
+        debug!("decode: (re)building scaler {fmt:?} {sw0}x{sh0} -> BGRA {w}x{h}");
+        let s = scaling::Context::get(fmt, sw0, sh0, format::Pixel::BGRA, w, h, scaling::Flags::BILINEAR)?;
+        d.scaler = Some((s, fmt, sw0, sh0));
     }
     let mut out = frame::Video::empty();
     d.scaler.as_mut().unwrap().0.run(f, &mut out)?;
