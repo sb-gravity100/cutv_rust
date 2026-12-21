@@ -1,3 +1,6 @@
+### `227c866` · 2026-12-21 · docs: add CHANGELOG.md with the 1.0.0 entry (19n)
+- `CHANGELOG.md`
+
 ### `5c53390` · 2026-12-21 · docs: replace the stale Copilot instructions with pointers to the current docs (19n)
 - `.github/copilot-instructions.md`
 
