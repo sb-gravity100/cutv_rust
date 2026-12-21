@@ -1,3 +1,6 @@
+### `1c05afb` · 2026-12-21 · docs: tick 19c NVENC fallback
+- `PHASES.md`
+
 ### `e4cdfef` · 2026-12-21 · fix(export): probe NVENC by opening it, retry the cut on the CPU encoder if NVENC fails (19c)
 - `src/export.rs`
 - `src/probe.rs`
