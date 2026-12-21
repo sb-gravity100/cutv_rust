@@ -268,6 +268,38 @@ SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
 - [x] 18k When playback reaches the end of the source, pause and put the playhead back at the start (next Play starts from 0).
 - [x] 18l Zooming the timeline fills it with more thumbnails: tiles are laid edge to edge across the visible range, each showing the nearest filmstrip frame (18a cache, ~0.27 s spacing), falling back to the 24 strip thumbnails where the filmstrip has nothing yet.
 
+## Phase 19 — 1.0.0 launch prep (target v1.0.0, 2026-12-21)
+
+No rehaul; see PLAN.md "1.0.0 launch readiness" for the why of each item. Fixes start after SB reviews the plan.
+
+P0 (blocks 1.0.0):
+- [ ] 19a Bundle the FFmpeg runtime DLLs (dependency walk in `release.mjs`, installed next to the exe by `cutv.iss`); drop the vcpkg-on-PATH requirement. (Pending SB's decision.)
+- [ ] 19b `LICENSE` + `THIRD_PARTY_NOTICES.md` (gifski AGPL-3.0, FFmpeg GPL build, x264/x265 and the rest), installed with the app and linked from an About entry. (Pending SB's license choice.)
+- [ ] 19c Real NVENC probe (open a tiny encoder once, cached) and a CPU retry in `export.rs` when the NVENC open fails; log both attempts.
+- [ ] 19d Panic hook (log message, thread, location, backtrace; native message box with the log path); startup errors shown in a dialog; survivable worker panics become a toast.
+- [ ] 19e Logs to `%LOCALAPPDATA%\cutv\logs\`, one per session, keep 10, size cap; session header with version/OS/GPU/FFmpeg info; Preferences "Open log folder" + "Copy diagnostics".
+- [ ] 19f Verify rotated phone video; if sideways, honour the display matrix in player, thumbs/filmstrip, crop and export.
+
+P1 (should land in 1.0.0):
+- [ ] 19g winres file metadata (ProductName, FileDescription, CompanyName, copyright, version).
+- [ ] 19h Brand spelling everywhere (title, README, installer); optional `cutv.exe` rename with installer migration. (Pending SB.)
+- [ ] 19i Code-signing certificate or README SmartScreen note. (Pending SB.)
+- [ ] 19j Updater: no `cmd /C` env expansion of the video path; log + toast on installer failure; verify the 0.4.1 -> 1.0.0 update end to end.
+- [ ] 19k Source-format verification matrix (10-bit HEVC, VFR, multi-audio, no audio, audio-only, TS offset, <1 s, non-ASCII, network share, >4 GB, IN = OUT, read-only output); results in PLAN.md.
+- [ ] 19l In-app open errors (Open, recent, drag-drop) toast and keep the current video.
+- [ ] 19m README refresh (shortcuts, status bar removal, screenshots, requirements, troubleshooting, license, privacy line).
+- [ ] 19n Repo hygiene: copilot-instructions, FILE_INDEX `export_check.rs`, move `mpv_spike` out of `src/bin`, `CHANGELOG.md`.
+- [ ] 19o Compare the cut size estimate with real exports; record in PLAN.md.
+
+P2 (after 1.0.0 or if time allows):
+- [ ] 19p Unit tests for pure logic; `cargo test` in the release preflight.
+- [ ] 19q GitHub Actions check/clippy/test with vcpkg caching. (Pending SB.)
+- [ ] 19r Empty-state window when launched with no file.
+- [ ] 19s yt-dlp URL support decision. (Pending SB.)
+- [ ] 19t Audit non-lock `.unwrap()`s.
+
+Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 1.0.0`, `npm run release`.
+
 ## Deferred (not scheduled)
 
 - yt-dlp URL download support.

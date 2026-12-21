@@ -253,3 +253,62 @@ Frame *extraction* — decode + a crop/setpts/scale/fps filter chain, same shape
 ## Module plan for remaining phases
 
 All planned phases are complete as of 2026-09-27; only the explicitly-deferred yt-dlp URL support remains unscheduled.
+
+## 1.0.0 launch readiness (Phase 19, 2026-12-21)
+
+Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. Launch prep only, no rehaul: the GPUI + ffmpeg-next architecture stays as is. "Every user" means a clean Windows 10/11 PC with any GPU (or none), no vcpkg, no terminal, and no way to read stderr. Tasks live in `PHASES.md` Phase 19.
+
+### Current state (v0.4.1, audited 2026-12-21)
+
+- Feature-complete for the core flow: open/drag-drop/recent, frame-exact scrub (segmented proxy + filmstrip), zoomable timeline, IN/OUT, crop, speed, cut export with overrides, GIF export, Preferences, settings persistence, signed auto-update, per-user Inno installer with context menu and PATH options.
+- Release tooling exists and works (`npm run bump`, `npm run release`, Ed25519-signed `latest.json`); v0.4.1 is the latest public release. Repo is public.
+- Logging: env_logger at `debug` by default, tee'd to stderr and `cutv.log` next to the exe.
+- Tests: only `updater::tests::version_compare`; the `examples/*` binaries (`export_check`, `player_check`, `proxy_bench`, `filmstrip_bench`, `gif_calib`) are manual smoke/bench tools. No CI.
+- Not buildable in the cloud sandbox used for this audit (Windows-only deps, rustc 1.97 < 1.100, no FFmpeg dev libs): every item below that says "verify" needs SB's PC.
+
+### P0: blocks 1.0.0
+
+1. **FFmpeg runtime is not shipped.** The installer carries only `cutv_rust.exe`. On a clean PC Windows refuses to start it ("avcodec-NN.dll was not found") before `main` runs, so not even `cutv.log` gets a line. Fix: `release.mjs` collects the DLLs the exe actually imports (recursive `dumpbin /dependents` walk over `C:\vcpkg\installed\x64-windows\bin`: avcodec/avformat/avfilter/avutil/swresample/swscale/avdevice/postproc plus x264, x265, vpx, aom, opus, vorbis, ogg, zlib, etc.) into a staging dir, and `cutv.iss` installs them next to the exe (the app dir is first in the DLL search order, so no PATH change). Record the installer size before/after. The README's "FFmpeg must already be on the machine" note goes away.
+2. **Licensing is undefined.** No `LICENSE` file, and the shipped binary links (a) **gifski, AGPL-3.0-or-later**, and (b) an FFmpeg built with the `gpl` feature plus x264/x265 (GPL-2.0-or-later). Distributing the combined binary means the app as shipped must be under a compatible copyleft license (AGPL-3.0-or-later is the straightforward fit; GPL-3.0-or-later code may combine with AGPL code) and the release must include license texts, third-party notices and a source offer (the public repo plus the exact vcpkg port/feature line covers the FFmpeg side). Not legal advice; SB decides. Ship `LICENSE`, `THIRD_PARTY_NOTICES.md` (generated with `cargo about` or `cargo-license` + FFmpeg/codec notices), install both, and link them from an About entry.
+3. **Export fails on PCs without a working NVIDIA GPU.** `probe::nvenc_available()` only checks that `h264_nvenc` is *registered*; the vcpkg build with `nvcodec` always registers it. On AMD/Intel/no-driver machines `open_as_with` fails in `export.rs`'s `VideoPipe::new` and the cut errors out with no CPU retry (`proxy.rs` already retries on CPU). Fix: probe NVENC by actually opening a tiny encoder once (cached), and in `cut_video` retry the video pipe on the CPU encoder if the NVENC open fails, logging both attempts. Same check for the `hevc_nvenc` path.
+4. **Failures are silent.** With `#![windows_subsystem = "windows"]` there is no console, so: `main`'s `Err` (file not found, probe of a corrupt/non-video file) exits with nothing shown; a panic on any thread prints to a stderr nobody sees and is missing from `cutv.log` (no panic hook); poisoned mutexes then cascade (`.unwrap()` on ~60 lock sites). Fix: a `std::panic::set_hook` that writes the panic message, thread name, location and a backtrace to the log, then shows a native message box (`rfd::MessageDialog`) with the log path; startup errors go through the same dialog; worker-thread panics that the UI can survive become an error toast instead of a crash.
+5. **Log file location and growth.** `cutv.log` sits next to the exe and is appended forever at `debug` level (per-frame-heavy modules make this large on long sessions). An all-users install (the installer allows the elevation dialog) puts the exe in Program Files, where the log can't be written at all. Fix (keeps SB's debug-first logging): move logs to `%LOCALAPPDATA%\cutv\logs\`, one file per session, keep the last 10 and cap each (e.g. 20 MB, then stop file logging with a final line). Session header: app version, Windows build, GPU/NVENC/NVDEC availability, FFmpeg library versions, settings path. Preferences gets "Open log folder" and "Copy diagnostics".
+6. **Phone videos (verify).** Nothing in `src/` reads rotation metadata (display matrix side data). Portrait phone clips likely play and export sideways. Verify with a rotated sample; if confirmed, apply the rotation in the player's swscale path, thumbnails/filmstrip, crop coordinates and export (`transpose` filter or keep the matrix on stream copy of metadata).
+
+### P1: should land in 1.0.0
+
+- **Windows file metadata.** `build.rs` only sets the icon, so Explorer/Task Manager show "cutv_rust" with no product name, description or company. Set `ProductName`, `FileDescription`, `CompanyName`, `LegalCopyright`, `ProductVersion` via winres.
+- **Name and exe.** Title bar/README say "CUTV", the tagline says "CutV", the binary is `cutv_rust.exe`. Pick one brand spelling. Renaming the exe to `cutv.exe` needs an installer migration (registry verbs, shortcut, `cutv.cmd`, updater relaunch path) and is optional.
+- **Unsigned installer.** Every new user gets SmartScreen's "Windows protected your PC". Options: an OV/EV code-signing certificate (costs money, SB's call), or document the "More info → Run anyway" step in the README.
+- **Updater edges.** `install_and_restart` builds a `cmd /C` line: a video path containing `%NAME%` gets env-expanded. An all-users install can't be updated by a `/VERYSILENT` per-user run (needs UAC) and fails silently. Fix: relaunch via a direct `CreateProcess` of the installer with args (or escape `%`), and log + toast when the installer exits non-zero. Verify the 0.4.1 → 1.0.0 update path end to end (old updater, new installer with DLLs).
+- **Source-format coverage (verify each with a sample, record results here):** 10-bit HEVC with normalize off (`hevc_nvenc` uses profile `main`, likely rejects p010), VFR phone footage, MKV with several audio tracks, no-audio clips, audio-only files, MPEG-TS with a start offset, very short (<1 s) clips, non-ASCII paths, paths on a network share, files over 4 GB, IN = OUT, export to a full or read-only folder.
+- **Error UX.** Opening an unsupported/corrupt file from inside the app (Open, recent, drag-drop) should show a toast and keep the current video, never close the app. Verify each entry point.
+- **README refresh.** Status bar mentions are stale (removed in 18h); shortcut table is missing P, L, Backspace, Up/Down, Tab, Z/Shift+Z, ?/F1 and hover-line I/O; add screenshots or a short GIF, system requirements, troubleshooting (log folder), license, a privacy line (the update check contacts GitHub; no telemetry).
+- **Repo hygiene.** `.github/copilot-instructions.md` is stale (says `cutv.py` is at the repo root, status bar, "no settings panels"): update or delete. `FILE_INDEX.md` lacks `examples/export_check.rs`. `src/bin/mpv_spike.rs` is built as a second binary by every `cargo build --release`: move it to `examples/` or behind a feature. Add `CHANGELOG.md` (from `commits.md`/release notes) with a 1.0.0 entry.
+- **Size estimate check.** The cut size estimate under CUT has never been compared with real exports (PLAN "Size estimates"). Run `export_check` on 3-4 sources and record estimate vs real.
+
+### P2: after 1.0.0 or if time allows
+
+- **Unit tests for pure logic:** `util::fmt_tc`/`fmt_speed`, `probe::atempo_chain`, `crop.rs` geometry and hit-testing, `settings` load of missing/corrupt/partial JSON, `GifOpts::estimate_bytes`, output name templating, `updater::is_newer`. `cargo test` then runs in the release preflight.
+- **CI:** GitHub Actions `windows-latest` running `cargo check`, `clippy`, `cargo test`, with vcpkg binary caching (the first FFmpeg build takes ~30 min). Releases stay local.
+- **First-run experience:** launching from the Start menu with no file opens a picker and exits on cancel; an empty-state window ("Drop a video here / Open") would be friendlier.
+- **yt-dlp URL support** (the one cutv.py feature not ported; deferred since 2026-09). Decide: 1.x or never.
+- Audit the non-lock `.unwrap()`s (player 23, proxy 13, filmstrip 9) for inputs that can actually fail.
+
+### Release checklist for v1.0.0
+
+1. All P0 items done and verified on SB's PC **and** on a clean Windows VM without vcpkg and without an NVIDIA GPU (the Hyper-V test VM fits).
+2. `export_check`, `player_check --proxy` pass on the sample set; results recorded.
+3. `cargo clippy` clean, `cargo test` passes.
+4. Docs synced: README, CHANGELOG, PLAN, PHASES, FILE_INDEX, LICENSE, notices.
+5. `npm run release -- --dry-run`, install the dry-run installer on the clean VM, then update an installed 0.4.1 to it.
+6. Only after SB's yes: `npm run bump -- 1.0.0`, `npm run release -- --notes-file notes.md` (pushes `main` + tag, publishes the GitHub release, which installed copies auto-update to).
+
+### Open questions for SB
+
+1. Bundle the FFmpeg DLLs in the installer (recommended) or keep requiring vcpkg?
+2. License for CutV (AGPL-3.0-or-later fits gifski + GPL FFmpeg), or swap gifski/drop the GPL codecs to allow a permissive license?
+3. Brand spelling: "CutV" or "CUTV"? Rename the exe to `cutv.exe`?
+4. Buy a code-signing certificate, or document the SmartScreen bypass?
+5. yt-dlp URL support: in 1.0, later, or never?
+6. CI on GitHub Actions: worth the vcpkg setup now, or after 1.0?
