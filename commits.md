@@ -1,3 +1,7 @@
+### `e4cdfef` · 2026-12-21 · fix(export): probe NVENC by opening it, retry the cut on the CPU encoder if NVENC fails (19c)
+- `src/export.rs`
+- `src/probe.rs`
+
 ### `07425d3` · 2026-12-21 · docs: record no-CI decision (19q)
 - `PLAN.md`
 - `PHASES.md`
