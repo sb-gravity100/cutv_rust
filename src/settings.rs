@@ -108,7 +108,7 @@ impl Settings {
     }
 }
 
-fn settings_path() -> Option<PathBuf> {
+pub fn settings_path() -> Option<PathBuf> {
     let base = std::env::var_os("APPDATA")?;
     Some(PathBuf::from(base).join("cutv").join("settings.json"))
 }
