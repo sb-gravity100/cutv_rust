@@ -1,3 +1,7 @@
+### `bc62613` · 2026-12-21 · feat(ui): Insta-cut window and setup-checklist UI gating (19u, 19v)
+- `src/app.rs`
+- `src/main.rs`
+
 ### `745e90c` · 2026-12-21 · feat(installer): remove the Insta-cut right-click entry on uninstall (19u)
 - `installer/cutv.iss`
 
