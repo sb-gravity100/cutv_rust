@@ -2742,6 +2742,17 @@ impl CutvApp {
                             this.status = "Recent files cleared".into();
                             cx.notify();
                         }))))
+                    .child(label("Troubleshooting"))
+                    .child(row().child(btn("p_open_logs", "Open log folder", TXT, 22.0, "Session logs (newest 10) to attach to a bug report")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let dir = crate::log_dir();
+                            info!("open log folder: {}", dir.display());
+                            if let Err(e) = std::process::Command::new("explorer").arg(&dir).spawn() {
+                                warn!("open log folder failed: {e}");
+                                this.status = format!("Couldn't open {}", dir.display());
+                            }
+                            cx.notify();
+                        }))))
                     .into_any_element()
             }
         };
