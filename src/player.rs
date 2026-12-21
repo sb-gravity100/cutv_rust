@@ -125,6 +125,9 @@ pub struct Player {
     seeking: bool,
     seek_issued_at: Option<Instant>,
     _stream: Option<cpal::Stream>, // must stay alive for audio output
+    /// Decode thread, joined by `shutdown()` so its file handles are closed
+    /// before the proxy temp files are deleted (19, v0.4.1 left one behind).
+    decode: Option<thread::JoinHandle<()>>,
 }
 
 impl Player {
@@ -163,7 +166,7 @@ impl Player {
             path: path.to_string(), fps: fps.max(1.0), ui: ui.clone(), latest_gen: latest_gen.clone(),
             audio, dev_rate, segs,
         };
-        thread::Builder::new()
+        let decode = thread::Builder::new()
             .name("cutv-decode".into())
             .spawn(move || {
                 if let Err(e) = decode_thread(ctx, cmd_rx) {
@@ -176,6 +179,7 @@ impl Player {
         let mut p = Player {
             duration, position: 0.0, paused: true, fps: fps.max(1.0),
             cmd_tx, ui, latest_gen, muted, volume, seeking: false, seek_issued_at: None, _stream: stream,
+            decode: Some(decode),
         };
         // Preroll: a paused seek to 0 delivers the first frame immediately.
         p.seek(0.0);
@@ -284,8 +288,31 @@ impl Player {
     }
 }
 
+impl Player {
+    /// Stops the decode thread and waits (up to 1 s) for it to exit, so the
+    /// files it has open are closed. Used on app exit before the proxy
+    /// cleanup; safe to call more than once.
+    pub fn shutdown(&mut self) {
+        let Some(h) = self.decode.take() else { return };
+        debug!("Player shutdown: stopping decode thread");
+        self.latest_gen.fetch_add(1, Ordering::SeqCst); // abort any in-flight seek
+        let _ = self.cmd_tx.send(Cmd::Quit);
+        let t0 = Instant::now();
+        while !h.is_finished() && t0.elapsed() < std::time::Duration::from_secs(1) {
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if h.is_finished() {
+            let _ = h.join();
+            debug!("Player shutdown: decode thread joined in {:?}", t0.elapsed());
+        } else {
+            warn!("Player shutdown: decode thread still running after 1 s; leaving it");
+        }
+    }
+}
+
 impl Drop for Player {
     fn drop(&mut self) {
+        if self.decode.is_none() { return; } // already shut down
         debug!("Player dropped; stopping decode thread");
         self.latest_gen.fetch_add(1, Ordering::SeqCst); // abort any in-flight seek
         let _ = self.cmd_tx.send(Cmd::Quit);

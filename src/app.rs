@@ -1733,7 +1733,10 @@ impl CutvApp {
 
 impl Drop for CutvApp {
     fn drop(&mut self) {
-        debug!("CutvApp dropped: cleaning up proxies");
+        debug!("CutvApp dropped: stopping playback, then cleaning up proxies");
+        // The decode thread may still hold a proxy segment open; close it
+        // first or that segment is left in %TEMP% (os error 32).
+        self.player.shutdown();
         crate::proxy::cleanup_all_proxies();
     }
 }
