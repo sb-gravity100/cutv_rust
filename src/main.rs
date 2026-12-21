@@ -19,6 +19,7 @@ mod player;
 mod probe;
 mod proxy;
 mod settings;
+mod shell;
 mod thumbs;
 mod updater;
 mod util;
