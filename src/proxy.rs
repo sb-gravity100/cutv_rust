@@ -160,6 +160,8 @@ pub fn spawn_proxy(path: String, waker: crate::util::Waker) -> ProxyHandle {
         let dir = std::env::temp_dir();
         let h = max_h();
         let manifest = dir.join(format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{h}p_{key}.txt"));
+        // Before reading or writing any of this proxy's files (see `claim`).
+        claim(&format!("cutv_proxy_v{PROXY_FORMAT_VERSION}_{h}p_{key}"));
 
         if let Some(segs) = read_manifest(&manifest) {
             debug!("scrub proxy: reusing {} cached segments for {path} ({manifest:?})", segs.len());
@@ -245,26 +247,94 @@ fn write_manifest(path: &std::path::Path, segs: &[ProxySeg]) {
 /// mid-session (see `app.rs::load_video`) so that switching back to an
 /// already-opened video reuses its existing proxy instead of
 /// re-transcoding; this is what actually clears them out.
+// ── Per-process ownership of proxy files ────────────────────────────────────
+//
+// Several CutV windows can run at once (Insta-cut from the right-click menu
+// makes that common). v0.4.x swept every `cutv_proxy_*` file on exit, which
+// deleted segments another running window was about to open ("No such file"
+// on the next seek). Now each process holds an open, non-deletable marker
+// `<stem>.inuse.<pid>` for every proxy it builds or reuses; a sweep skips any
+// stem whose marker can't be deleted (its owner is alive) and deletes stale
+// markers left by crashed processes.
+
+/// Open marker handles of this process: (stem, marker path, handle).
+static MARKERS: Mutex<Vec<(String, PathBuf, File)>> = Mutex::new(Vec::new());
+
+/// Opens a marker that other processes can read but not delete while we
+/// hold it (Windows sharing mode without FILE_SHARE_DELETE).
+fn open_marker(p: &std::path::Path) -> std::io::Result<File> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x1;
+        o.share_mode(FILE_SHARE_READ);
+    }
+    o.open(p)
+}
+
+/// Marks `stem` (`cutv_proxy_v<V>_<h>p_<key>`) as in use by this process.
+fn claim(stem: &str) {
+    let mut m = MARKERS.lock().unwrap();
+    if m.iter().any(|(s, _, _)| s == stem) { return; }
+    let path = std::env::temp_dir().join(format!("{stem}.inuse.{}", std::process::id()));
+    match open_marker(&path) {
+        Ok(f) => { debug!("scrub proxy: claimed {stem}"); m.push((stem.to_string(), path, f)); }
+        Err(e) => warn!("scrub proxy: could not create marker {path:?}: {e} (another CutV window may delete this proxy)"),
+    }
+}
+
+/// Exit-time sweep: releases this process's markers, then deletes every
+/// `cutv_proxy_*` file not in use by another running CutV.
 pub fn cleanup_all_proxies() {
-    let dir = std::env::temp_dir();
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(e) => e,
-        Err(e) => {
-            debug!("scrub proxy cleanup: failed to read {dir:?}: {e}");
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with("cutv_proxy_") {
-            let path = entry.path();
-            if let Err(e) = std::fs::remove_file(&path) {
-                debug!("scrub proxy cleanup: failed to remove {path:?}: {e}");
-            } else {
-                debug!("scrub proxy cleanup: removed {path:?}");
-            }
+    let own: Vec<_> = std::mem::take(&mut *MARKERS.lock().unwrap());
+    for (stem, path, f) in own {
+        drop(f);
+        match std::fs::remove_file(&path) {
+            Ok(()) => debug!("scrub proxy: released {stem}"),
+            Err(e) => debug!("scrub proxy: release marker {path:?}: {e}"),
         }
     }
+    sweep("exit");
+}
+
+/// Preferences "Clear proxy cache": like the exit sweep, but this window's
+/// own proxies stay (its markers are kept).
+pub fn clear_unused_proxies() {
+    sweep("clear cache");
+}
+
+fn sweep(why: &str) {
+    let dir = std::env::temp_dir();
+    let names: Vec<String> = match std::fs::read_dir(&dir) {
+        Ok(rd) => rd.flatten().map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with("cutv_proxy_")).collect(),
+        Err(e) => { debug!("scrub proxy cleanup ({why}): failed to read {dir:?}: {e}"); return; }
+    };
+    let own: Vec<String> = MARKERS.lock().unwrap().iter().map(|(s, _, _)| s.clone()).collect();
+    // Stems some running process still holds. A marker we can delete
+    // belonged to a process that is gone.
+    let mut live = own.clone();
+    for n in names.iter().filter(|n| n.contains(".inuse.")) {
+        let stem = n.split(".inuse.").next().unwrap_or_default().to_string();
+        if own.contains(&stem) && n.ends_with(&format!(".inuse.{}", std::process::id())) { continue; }
+        match std::fs::remove_file(dir.join(n)) {
+            Ok(()) => debug!("scrub proxy cleanup ({why}): removed stale marker {n}"),
+            Err(e) => { debug!("scrub proxy cleanup ({why}): {stem} in use by another CutV ({e})"); live.push(stem); }
+        }
+    }
+    let is_live = |n: &str| live.iter().any(|s| n.starts_with(s.as_str()) && matches!(n.as_bytes().get(s.len()), Some(b'_') | Some(b'.')));
+    let (mut removed, mut kept) = (0, 0);
+    for n in names.iter().filter(|n| !n.contains(".inuse.")) {
+        if is_live(n) { kept += 1; continue; }
+        let path = dir.join(n);
+        match std::fs::remove_file(&path) {
+            Ok(()) => { removed += 1; debug!("scrub proxy cleanup ({why}): removed {path:?}"); }
+            Err(e) => debug!("scrub proxy cleanup ({why}): failed to remove {path:?}: {e}"),
+        }
+    }
+    log::info!("scrub proxy cleanup ({why}): removed {removed} files, kept {kept} in use ({} live proxies)", live.len());
 }
 
 /// Per-stage wall time of one proxy transcode (Phase 17e measurement).

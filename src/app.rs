@@ -2837,7 +2837,7 @@ impl CutvApp {
                     .child(row().child(btn("p_clear_proxy", "Clear proxy cache", TXT, 22.0, "Delete cached cutv_proxy_* files in the temp folder (the one in use stays)")
                         .on_click(cx.listener(|this, _, _, cx| {
                             let before = proxy_cache_bytes();
-                            crate::proxy::cleanup_all_proxies();
+                            crate::proxy::clear_unused_proxies();
                             let freed = before.saturating_sub(proxy_cache_bytes());
                             info!("proxy cache cleared: {freed} bytes freed");
                             this.status = format!("Proxy cache cleared: {} freed", fmt_bytes(freed as f64));
