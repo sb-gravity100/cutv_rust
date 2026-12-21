@@ -1723,7 +1723,9 @@ impl CutvApp {
                 // Land exactly on the intended frame once the scrub ends,
                 // unless that exact seek already went out (a plain click).
                 self.scrub_dirty = false;
-                if self.drag_seek_t.is_some_and(|t| (t - self.cur_t).abs() < 1e-6) {
+                // Half a frame of slack: poll() may have snapped cur_t to the landed frame.
+                let half_frame = 0.5 / self.fps.max(1.0);
+                if self.drag_seek_t.is_some_and(|t| (t - self.cur_t).abs() < half_frame) {
                     debug!("drag end: already seeked to {:.3}, no second seek", self.cur_t);
                 } else {
                     self.seek(self.cur_t);
