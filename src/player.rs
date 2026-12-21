@@ -594,7 +594,14 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
                 let target = route(&ctx, t);
                 if target.as_ref().map(|x| x.0) != d.seg {
                     debug!("decode: seek {t:.3} switches input {:?} -> {:?}", d.seg, target.as_ref().map(|x| x.0));
-                    switch_input(&mut d, &ctx, target, speed, keep_pitch);
+                    let to_seg = target.is_some();
+                    // A segment that can't be opened (deleted from %TEMP%, say)
+                    // must not leave the old input in place: the seek would land
+                    // in the wrong file's timeline. Fall back to the source.
+                    if !switch_input(&mut d, &ctx, target, speed, keep_pitch) && to_seg && d.seg.is_some() {
+                        warn!("decode: falling back to the source for the seek to {t:.3}");
+                        switch_input(&mut d, &ctx, None, speed, keep_pitch);
+                    }
                 }
             }
             // Always rebuild: atempo/aresample hold pre-seek samples internally.
@@ -683,7 +690,15 @@ fn decode_thread(ctx: DecodeCtx, rx: Receiver<Cmd>) -> anyhow::Result<()> {
                 if end.is_finite() {
                     let to_source = next.is_none();
                     debug!("decode: segment {k} ended at {end:.3}; continuing on {}", if to_source { "source" } else { "next segment" });
-                    if switch_input(&mut d, &ctx, next.map(|s| (k + 1, s)), speed, keep_pitch) && to_source {
+                    let mut ok = switch_input(&mut d, &ctx, next.map(|s| (k + 1, s)), speed, keep_pitch);
+                    let mut on_source = to_source;
+                    if !ok && !to_source {
+                        // Next segment unreadable: carry on from the source instead.
+                        warn!("decode: next segment {} unreadable; continuing on the source at {end:.3}", k + 1);
+                        ok = switch_input(&mut d, &ctx, None, speed, keep_pitch);
+                        on_source = true;
+                    }
+                    if ok && on_source {
                         let ts = (end * AV_TIME_BASE).round() as i64;
                         if let Err(e) = d.ictx.seek(ts, ..ts) { warn!("decode: source seek({end:.3}) failed: {e}"); }
                         d.resume_skip = Some(end);
