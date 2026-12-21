@@ -1,5 +1,6 @@
-; Inno Setup script — exe-only installer. Requires the FFmpeg runtime DLLs
-; (vcpkg install, with vcpkg's bin dir on PATH) already set up on the target.
+; Inno Setup script. Ships the exe plus the FFmpeg/codec DLLs and the VC++
+; runtime it imports (19a), staged by scripts/release.mjs into
+; target\installer\runtime, so the target PC needs no vcpkg or PATH setup.
 ; Built by scripts/release.mjs, which passes /DAppVersion=<Cargo.toml version>.
 ; Installs per-user (no UAC prompt), so the in-app updater can run it with
 ; /VERYSILENT and nothing pops up (src/updater.rs).
@@ -36,6 +37,10 @@ Name: "addtopath"; Description: "Add CutV to PATH (run ""cutv <video>"" from a t
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "cutv.cmd"; DestDir: "{app}"; Flags: ignoreversion
+; FFmpeg/codec + VC++ runtime DLLs, loaded from the exe's own folder (first in
+; the DLL search order), so a vcpkg bin dir on PATH can't shadow them.
+Source: "..\target\installer\runtime\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 
 ; Per-extension verbs: the PerceivedType-level SystemFileAssociationsideo key
 ; doesn't show in the main right-click menu on Windows 10 (see PHASES.md).
