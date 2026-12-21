@@ -1,3 +1,7 @@
+### `60bea3d` · 2026-12-21 · fix(proxy): per-process in-use markers so one CutV window's cleanup can't delete another's proxy
+- `src/proxy.rs`
+- `src/app.rs`
+
 ### `6fb0867` · 2026-12-21 · fix(player): join the decode thread on exit so the proxy cleanup can delete every segment
 - `src/player.rs`
 - `src/app.rs`
