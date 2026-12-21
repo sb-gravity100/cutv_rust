@@ -1,3 +1,6 @@
+### `4349b4e` · 2026-12-21 · docs(readme): full shortcuts, requirements, troubleshooting, privacy and license (19m)
+- `README.md`
+
 ### `fed26e4` · 2026-12-21 · fix(updater): pass paths to the relaunch command via env vars, relaunch and log on installer failure (19j)
 - `src/updater.rs`
 
