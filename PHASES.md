@@ -298,6 +298,9 @@ P2 (after 1.0.0 or if time allows):
 - [x] 19s yt-dlp URL support: SB decided never (2026-12-21); removed from the deferred list.
 - [ ] 19t Audit non-lock `.unwrap()`s.
 
+UI for every kind of user (SB, 2026-12-21; in 1.0 scope):
+- [ ] 19u Insta-cut: Explorer "Insta-cut with CutV" entry toggled in Preferences, compact window (preview, IN/OUT, Save MP4 / Save GIF), "Open in full editor". Design in PLAN.md "UI for every kind of user"; details pending SB.
+
 Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 1.0.0`, `npm run release`.
 
 ## Deferred (not scheduled)

@@ -304,6 +304,17 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 5. `npm run release -- --dry-run`, install the dry-run installer on the clean VM, then update an installed 0.4.1 to it.
 6. Only after SB's yes: `npm run bump -- 1.0.0`, `npm run release -- --notes-file notes.md` (pushes `main` + tag, publishes the GitHub release, which installed copies auto-update to).
 
+### UI for every kind of user (19u, added 2026-12-21)
+
+SB: the tagline means custom UIs for every sort of user, and that is in 1.0 scope. First user type, in SB's words: "add insta-cut to right click context menu. not a full-on complex window but for people who want to instantly cut something and export it quickly without hassle either gif or mp4". Turned on in Preferences.
+
+Draft design (open points are asked one at a time):
+- **Entry:** a second Explorer verb, "Insta-cut with CutV", per extension under `HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\InstaCutCutV`, running `cutv_rust.exe --insta "%1"`. The Preferences toggle writes or removes the keys itself (per-user, no admin). The installer's uninstall deletes them (`dontcreatekey uninsdeletekey`).
+- **Window:** compact (about 720x480), no side panel, no proxy settings: video preview, play/pause, a simple timeline with IN/OUT handles (same shortcuts: Space, I, O, arrows, comma/period), and two big buttons, **Save MP4** and **Save GIF**, with the size estimate under each.
+- **Defaults:** MP4 uses the normalize path (H.264/AAC), GIF uses the saved GIF options; output goes next to the source (or the Preferences output folder) with the usual name template. No crop, speed or overrides here.
+- **Way out:** an "Open in full editor" button carries the file and IN/OUT over to the normal window.
+- Reuses `Player`, the filmstrip, `export::cut_video` and `gif::spawn_gif_export`; only the view is new (`src/insta.rs`), plus the `--insta` arg in `main.rs` and the toggle in Preferences.
+
 ### Open questions for SB
 
 1. ~~Bundle the FFmpeg DLLs or keep requiring vcpkg?~~ Decided 2026-12-21: bundle (19a).
