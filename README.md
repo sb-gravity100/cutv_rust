@@ -64,12 +64,20 @@ Frame-accurate scrubbing, near-lossless cuts, GIF export, and it updates itself.
 | Key | Action |
 |---|---|
 | <kbd>Space</kbd> | Play / pause |
-| <kbd>←</kbd> <kbd>→</kbd> | Seek ±5 s |
-| <kbd>,</kbd> <kbd>.</kbd> | Step ±1 frame (hold to repeat) |
-| <kbd>I</kbd> / <kbd>O</kbd> | Set IN / OUT at the playhead |
-| <kbd>M</kbd> | Mute |
+| <kbd>←</kbd> <kbd>→</kbd> | Back / forward 5 s (<kbd>Shift</kbd>: 1 s) |
+| <kbd>,</kbd> <kbd>.</kbd> | Previous / next frame (hold to repeat) |
+| <kbd>I</kbd> / <kbd>O</kbd> | Set IN / OUT at the hover line, else the playhead |
+| <kbd>Shift</kbd>+<kbd>I</kbd> / <kbd>O</kbd> | Jump to IN / OUT |
+| <kbd>Backspace</kbd> | Clear IN / OUT |
+| <kbd>P</kbd> / <kbd>L</kbd> | Play IN → OUT once / loop it |
+| <kbd>↑</kbd> <kbd>↓</kbd> / <kbd>M</kbd> | Volume / mute |
 | <kbd>Enter</kbd> | Export the cut |
 | <kbd>G</kbd> | Export a GIF |
+| <kbd>Tab</kbd> | Show / hide the side panel |
+| <kbd>Z</kbd> / <kbd>Shift</kbd>+<kbd>Z</kbd>, <kbd>Ctrl</kbd>+wheel | Zoom the timeline: fit / IN-OUT / free |
+| <kbd>?</kbd> or <kbd>F1</kbd> | All shortcuts |
+
+Shortcuts for tools you hide in the setup checklist are turned off, and the help overlay only lists what's on screen.
 
 Cuts are saved next to the source as `<name>_cut_<timestamp>.<ext>`, and GIFs as `<name>_gif_<timestamp>.gif`.
 
@@ -84,9 +92,14 @@ Grab **`cutv-setup-x.y.z.exe`** from the [latest release](https://github.com/sb-
 > [!NOTE]
 > The installer isn't code-signed yet, so Windows SmartScreen may show **"Windows protected your PC"** the first time you run it. Click **More info**, then **Run anyway**. Only do this for an installer you downloaded from this repo's [Releases](https://github.com/sb-gravity100/cutv_rust/releases) page.
 
-After that, CutV keeps itself current: when a new release is out, an **Update & restart** button appears in the status bar.
+After that, CutV keeps itself current: when a new release is out, an **Update & restart** button appears at the top right of the video.
 
 The installer includes everything CutV needs (FFmpeg, the codecs and the Visual C++ runtime), so there's nothing else to set up.
+
+## System requirements
+
+- Windows 10 or 11, 64-bit
+- Any GPU. NVIDIA GPUs speed up exports and the scrub preview (NVENC/NVDEC); everything else uses the CPU.
 
 ## Usage
 
@@ -132,6 +145,20 @@ npm run release -- --notes-file notes.md
 ```
 
 `bump` updates the version in `Cargo.toml` (its only source), commits and tags. `release` then builds the exe and the installer, Ed25519-signs the installer, writes `latest.json`, and publishes everything as a GitHub release, which installed copies pick up automatically. Add `--dry-run` to build without publishing.
+
+## Troubleshooting
+
+- **Something went wrong?** Preferences → App → **Open log folder**. Each session writes its own log to `%LOCALAPPDATA%\cutv\logs\` (newest 10 kept). Attach the newest one to a [bug report](https://github.com/sb-gravity100/cutv_rust/issues).
+- **CutV crashed:** a message box shows where the details were saved.
+- **"Windows protected your PC":** see the note under [Installing](#installing).
+
+## Privacy
+
+CutV works offline. The only network request is the update check against this repo's GitHub releases (turn it off in Preferences, or set `CUTV_NO_UPDATE=1`). No telemetry, no accounts.
+
+## License
+
+CutV is free software under the [GNU AGPL-3.0-or-later](LICENSE). It ships FFmpeg (GPL build), x264, x265, gifski and other open-source components; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## How it works
 
