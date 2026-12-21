@@ -1,3 +1,10 @@
+### `a1c3bcb` · 2026-12-21 · docs: Insta-cut and setup checklist in PLAN, PHASES, FILE_INDEX, README, CLAUDE (19u, 19v)
+- `PLAN.md`
+- `PHASES.md`
+- `FILE_INDEX.md`
+- `README.md`
+- `CLAUDE.md`
+
 ### `bc62613` · 2026-12-21 · feat(ui): Insta-cut window and setup-checklist UI gating (19u, 19v)
 - `src/app.rs`
 - `src/main.rs`
