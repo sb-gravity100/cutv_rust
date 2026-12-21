@@ -1,3 +1,10 @@
+### `a40db98` · 2026-12-21 · feat(ui): rewind at end of source (18k), filmstrip tiles on zoomed timeline (18l)
+- `src/app.rs`
+- `PHASES.md`
+
+### `63fc3e0` · 2026-12-21 · docs: plan end-of-playback rewind and zoomed thumbnails (18k, 18l)
+- `PHASES.md`
+
 ### `f4f4899` · 2026-12-21 · chore: release v0.4.0
 - `Cargo.toml`
 - `Cargo.lock`
