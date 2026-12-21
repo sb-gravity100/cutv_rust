@@ -8,7 +8,8 @@
 // API functions we need through raw function pointers — the same approach
 // python-mpv takes via ctypes.
 //
-// Usage: cargo run --bin mpv_spike -- [path-to-libmpv-2.dll] [path-to-video]
+// Usage: cargo run --example mpv_spike -- [path-to-libmpv-2.dll] [path-to-video]
+// (moved from src/bin in 19n so release builds no longer compile it)
 
 use std::ffi::{c_char, c_int, c_void, CString};
 
