@@ -4,6 +4,7 @@
   "description": "Release tooling only (no JS in the app). Version lives in Cargo.toml.",
   "scripts": {
     "bump": "node scripts/bump-version.mjs",
-    "release": "node scripts/release.mjs"
+    "release": "node scripts/release.mjs",
+    "notices": "node scripts/gen-notices.mjs"
   }
 }
