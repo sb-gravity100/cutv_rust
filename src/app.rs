@@ -2753,6 +2753,26 @@ impl CutvApp {
                             }
                             cx.notify();
                         }))))
+                    .child(div().text_size(px(12.0)).text_color(c(TXT_DIM)).mt(px(4.0)).child(format!("CutV v{} · AGPL-3.0-or-later", updater::VERSION)))
+                    .child(row().child(btn("p_licenses", "Licenses", TXT, 22.0, "Show LICENSE.txt and the third-party notices installed with CutV")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            // Installed next to the exe by cutv.iss (19b).
+                            let notices = std::env::current_exe().ok()
+                                .and_then(|p| p.parent().map(|d| d.join("THIRD_PARTY_NOTICES.md")));
+                            match notices {
+                                Some(p) if p.exists() => {
+                                    info!("show licenses: {}", p.display());
+                                    if let Err(e) = std::process::Command::new("explorer").arg(format!("/select,{}", p.display())).spawn() {
+                                        warn!("show licenses failed: {e}");
+                                    }
+                                }
+                                other => {
+                                    debug!("licenses: notices not found next to the exe ({other:?})");
+                                    this.status = "License files ship with the installer; see LICENSE in the source repo".into();
+                                }
+                            }
+                            cx.notify();
+                        }))))
                     .into_any_element()
             }
         };
