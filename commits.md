@@ -1,3 +1,7 @@
+### `a2b5c94` · 2026-12-21 · feat(release): ship notices in the installer, regenerate and check them in preflight (19b)
+- `scripts/release.mjs`
+- `installer/cutv.iss`
+
 ### `a1dcbe2` · 2026-12-21 · docs: generated THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES.txt (19b)
 - `THIRD_PARTY_NOTICES.md`
 - `THIRD_PARTY_LICENSES.txt`
