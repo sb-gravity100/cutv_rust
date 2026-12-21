@@ -1,3 +1,7 @@
+### `b796e49` · 2026-12-21 · docs: plan the Insta-cut mode (19u)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `138d86b` · 2026-12-21 · docs: exe metadata in PHASES and FILE_INDEX (19g)
 - `PHASES.md`
 - `FILE_INDEX.md`
