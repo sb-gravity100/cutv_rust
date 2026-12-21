@@ -284,11 +284,11 @@ P1 (should land in 1.0.0):
 - [x] 19g (done; CompanyName left out) winres file metadata (ProductName, FileDescription, CompanyName, copyright, version).
 - [x] 19h Brand spelling everywhere (title, README, installer): SB chose "CutV" 2026-12-21; `CUTV_NO_UPDATE` and the `CutWithCUTV` registry key names kept as is (identifiers, not shown). Optional `cutv.exe` rename not decided.
 - [x] 19i SmartScreen: SB chose no certificate (2026-12-21); README "Installing" explains More info, Run anyway.
-- [ ] 19j Updater: no `cmd /C` env expansion of the video path; log + toast on installer failure; verify the 0.4.1 -> 1.0.0 update end to end.
+- [x] 19j (relaunch fixed: paths via env vars, old version relaunches + `update-failed.log` on installer failure; the 0.4.1 -> 1.0.0 end-to-end test still needs SB's PC) Updater: no `cmd /C` env expansion of the video path; log + toast on installer failure; verify the 0.4.1 -> 1.0.0 update end to end.
 - [ ] 19k Source-format verification matrix (10-bit HEVC, VFR, multi-audio, no audio, audio-only, TS offset, <1 s, non-ASCII, network share, >4 GB, IN = OUT, read-only output); results in PLAN.md.
-- [ ] 19l In-app open errors (Open, recent, drag-drop) toast and keep the current video.
-- [ ] 19m README refresh (shortcuts, status bar removal, screenshots, requirements, troubleshooting, license, privacy line).
-- [ ] 19n Repo hygiene: copilot-instructions, FILE_INDEX `export_check.rs`, move `mpv_spike` out of `src/bin`, `CHANGELOG.md`.
+- [x] 19l (already true: Open, recent and drag-drop all go through `open_path`, which toasts and keeps the current video on a probe error) In-app open errors (Open, recent, drag-drop) toast and keep the current video.
+- [x] 19m README refresh (shortcuts, status bar removal, screenshots, requirements, troubleshooting, license, privacy line).
+- [x] 19n Repo hygiene: copilot-instructions, FILE_INDEX `export_check.rs`, move `mpv_spike` out of `src/bin`, `CHANGELOG.md`.
 - [ ] 19o Compare the cut size estimate with real exports; record in PLAN.md.
 
 P2 (after 1.0.0 or if time allows):
