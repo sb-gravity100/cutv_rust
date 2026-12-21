@@ -1,3 +1,7 @@
+### `138d86b` · 2026-12-21 · docs: exe metadata in PHASES and FILE_INDEX (19g)
+- `PHASES.md`
+- `FILE_INDEX.md`
+
 ### `aa87c90` · 2026-12-21 · feat(build): exe version metadata (ProductName, FileDescription, copyright) (19g)
 - `build.rs`
 
