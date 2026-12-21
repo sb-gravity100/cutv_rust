@@ -1,3 +1,6 @@
+### `673e375` · 2026-12-21 · feat(installer): install the bundled runtime DLLs and LICENSE.txt (19a)
+- `installer/cutv.iss`
+
 ### `0af7bd0` · 2026-12-21 · feat(release): stage FFmpeg and VC++ runtime DLLs next to the exe via a PE import walk (19a)
 - `scripts/release.mjs`
 
