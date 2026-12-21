@@ -9,12 +9,21 @@
 // pushing or publishing; --skip-build reuses the existing installer.
 import { spawnSync } from "node:child_process";
 import { createPrivateKey, sign } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 const REPO = "sb-gravity100/cutv_rust";
 const OUT = "target/installer";
+// FFmpeg + codec DLLs bundled next to the exe (19a). vcpkg's dynamic x64
+// triplet; override with VCPKG_BIN. Staged here, picked up by cutv.iss.
+const VCPKG_BIN = process.env.VCPKG_BIN ?? "C:\\vcpkg\\installed\\x64-windows\\bin";
+const RUNTIME_DIR = `${OUT}/runtime`;
+const EXE = "target/release/cutv_rust.exe";
+// The MSVC C++ runtime the exe and the vcpkg DLLs import. Microsoft allows
+// app-local deployment of these, so a PC without the VC++ redist still starts.
+const VC_RUNTIME = /^(vcruntime140(_1)?|msvcp140(_1|_2|_atomic_wait|_codecvt_ids)?|concrt140|vcomp140)\.dll$/i;
+const SYSTEM32 = join(process.env.SystemRoot ?? "C:\\Windows", "System32");
 const KEY_PATH = join(homedir(), ".cutv", "update-signing.pem");
 const ISCC_CANDIDATES = [
   join(process.env.LOCALAPPDATA ?? "", "Programs", "Inno Setup 6", "ISCC.exe"),
@@ -77,9 +86,77 @@ function preflight(args) {
   return { version, tag, iscc };
 }
 
+/** DLL names a PE file imports (normal + delay-load import tables), lowercase. */
+function peImports(file) {
+  const b = readFileSync(file);
+  const pe = b.readUInt32LE(0x3c);
+  if (b.toString("latin1", pe, pe + 4) !== "PE\0\0") throw new Error(`not a PE file: ${file}`);
+  const nSections = b.readUInt16LE(pe + 6);
+  const optSize = b.readUInt16LE(pe + 20);
+  const opt = pe + 24;
+  const magic = b.readUInt16LE(opt);
+  const dirs = opt + (magic === 0x20b ? 112 : 96); // PE32+ : PE32
+  const secs = [];
+  for (let i = 0; i < nSections; i++) {
+    const s = opt + optSize + i * 40;
+    secs.push({ va: b.readUInt32LE(s + 12), vsize: Math.max(b.readUInt32LE(s + 8), b.readUInt32LE(s + 16)), raw: b.readUInt32LE(s + 20) });
+  }
+  const off = (rva) => {
+    const s = secs.find((x) => rva >= x.va && rva < x.va + x.vsize);
+    return s ? rva - s.va + s.raw : -1;
+  };
+  const cstr = (o) => b.toString("latin1", o, b.indexOf(0, o));
+  const names = new Set();
+  const walk = (dirIndex, descSize, nameField) => {
+    const rva = b.readUInt32LE(dirs + dirIndex * 8);
+    if (!rva) return;
+    for (let o = off(rva); o >= 0 && o + descSize <= b.length; o += descSize) {
+      if (b.subarray(o, o + descSize).every((x) => x === 0)) break;
+      const nameOff = off(b.readUInt32LE(o + nameField));
+      if (nameOff >= 0) names.add(cstr(nameOff).toLowerCase());
+    }
+  };
+  walk(1, 20, 12); // IMAGE_DIRECTORY_ENTRY_IMPORT
+  walk(13, 32, 4); // IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT
+  return [...names];
+}
+
+/** Copies every DLL the exe needs from vcpkg (recursively) plus the VC++ runtime into RUNTIME_DIR. */
+function stageRuntime() {
+  if (!existsSync(EXE)) fail(`missing build output: ${EXE}`);
+  if (!existsSync(VCPKG_BIN)) fail(`vcpkg bin dir not found: ${VCPKG_BIN} (set VCPKG_BIN)`);
+  const vcpkg = new Map(readdirSync(VCPKG_BIN).filter((f) => /\.dll$/i.test(f)).map((f) => [f.toLowerCase(), join(VCPKG_BIN, f)]));
+  const found = new Map(); // lowercase name -> source path
+  const missing = new Set();
+  const queue = [EXE];
+  while (queue.length) {
+    const file = queue.shift();
+    for (const dll of peImports(file)) {
+      if (found.has(dll)) continue;
+      const src = vcpkg.get(dll) ?? (VC_RUNTIME.test(dll) && existsSync(join(SYSTEM32, dll)) ? join(SYSTEM32, dll) : null);
+      if (src) { found.set(dll, src); queue.push(src); }
+      else if (VC_RUNTIME.test(dll)) missing.add(dll);
+      // anything else is a Windows system DLL (kernel32, d3d11, api-ms-win-*, ...)
+    }
+  }
+  if (missing.size) fail(`VC++ runtime DLLs not found in ${SYSTEM32}: ${[...missing].join(", ")}`);
+  rmSync(RUNTIME_DIR, { recursive: true, force: true });
+  mkdirSync(RUNTIME_DIR, { recursive: true });
+  let bytes = 0;
+  for (const [name, src] of [...found].sort()) {
+    copyFileSync(src, join(RUNTIME_DIR, name));
+    bytes += statSync(src).size;
+    log("bundle", { dll: name, from: src });
+  }
+  if (![...found.keys()].some((n) => n.startsWith("avcodec"))) fail("no avcodec DLL found: is the exe linked against vcpkg's FFmpeg?");
+  log("runtime staged", { dlls: found.size, mb: +(bytes / 1048576).toFixed(1), dir: RUNTIME_DIR });
+}
+
 function build({ version, iscc }) {
   log("building exe (cargo build --release)");
   run("cargo", ["build", "--release"], { inherit: true });
+  log("staging FFmpeg/VC++ runtime DLLs");
+  stageRuntime();
   log("building installer (ISCC)");
   run(iscc, ["/Q", `/DAppVersion=${version}`, "installer\\cutv.iss"], { inherit: true });
   log("build finished");
