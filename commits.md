@@ -1,3 +1,7 @@
+### `6fb0867` · 2026-12-21 · fix(player): join the decode thread on exit so the proxy cleanup can delete every segment
+- `src/player.rs`
+- `src/app.rs`
+
 ### `a1c3bcb` · 2026-12-21 · docs: Insta-cut and setup checklist in PLAN, PHASES, FILE_INDEX, README, CLAUDE (19u, 19v)
 - `PLAN.md`
 - `PHASES.md`
