@@ -65,6 +65,15 @@ Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithC
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithCUTV"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithCUTV\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: contextmenu
 
+; "Insta-cut with CutV" (19u) is written by the app itself (Preferences /
+; setup checklist, src/shell.rs). These entries never create it; they only
+; make sure uninstall removes it.
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\InstaCutCutV"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\InstaCutCutV"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\InstaCutCutV"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\InstaCutCutV"; Flags: dontcreatekey uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\InstaCutCutV"; Flags: dontcreatekey uninsdeletekey
+
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
 Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
