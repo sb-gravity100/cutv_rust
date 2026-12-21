@@ -1,3 +1,7 @@
+### `a9f1c4e` · 2026-12-21 · docs: 1.0.0 launch readiness plan (Phase 19)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `a40db98` · 2026-12-21 · feat(ui): rewind at end of source (18k), filmstrip tiles on zoomed timeline (18l)
 - `src/app.rs`
 - `PHASES.md`
