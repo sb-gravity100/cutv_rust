@@ -1,3 +1,6 @@
+### `45d3562` · 2026-12-21 · feat(prefs): version, license line and Licenses button in App behaviour (19b)
+- `src/app.rs`
+
 ### `a2b5c94` · 2026-12-21 · feat(release): ship notices in the installer, regenerate and check them in preflight (19b)
 - `scripts/release.mjs`
 - `installer/cutv.iss`
