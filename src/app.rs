@@ -34,7 +34,7 @@ use crate::gif::{self, GifOutcome};
 use crate::icons::icon;
 use crate::player::Player;
 use crate::proxy::spawn_proxy;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Density, OpenIn, PanelSide, Settings, TimelineSize, UiProfile, Usage};
 use crate::thumbs::{ThumbData, spawn_thumbs};
 use crate::updater::{self, PendingUpdate};
 use crate::util::{fmt_speed, fmt_tc, parse_tc, Waker};
@@ -269,6 +269,14 @@ pub struct CutvApp {
     folded: Vec<String>,
     help_open: bool,
     recent_open: bool,
+    /// Compact Insta-cut window (19u): video, timeline, Save MP4 / Save GIF.
+    insta: bool,
+    /// "Make CutV yours" setup checklist (19v): open, step 0..=2, the draft
+    /// being edited and the usage picked in step 1.
+    setup_open: bool,
+    setup_step: u8,
+    setup_draft: UiProfile,
+    setup_usage: Option<Usage>,
     /// Preferences modal (18i) and its tab: 0 playback/proxy, 1 output, 2 app.
     prefs_open: bool,
     prefs_tab:  u8,
@@ -307,9 +315,9 @@ pub struct CutvApp {
 impl CutvApp {
     pub fn new(
         path: String, duration: f64, fps: f64, src_w: u32, src_h: u32,
-        window: &mut Window, cx: &mut Context<Self>,
+        insta: bool, window: &mut Window, cx: &mut Context<Self>,
     ) -> Self {
-        debug!("src {src_w}x{src_h}  fps={fps:.3}  dur={duration:.3}s");
+        debug!("src {src_w}x{src_h}  fps={fps:.3}  dur={duration:.3}s  insta={insta}");
         let mut st = settings::load();
         st.push_recent(&path);
         settings::save(&st);
@@ -352,7 +360,7 @@ impl CutvApp {
         });
 
         let src_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        CutvApp {
+        let mut app = CutvApp {
             src_rates: crate::probe::stream_rates(&path),
             path, duration, fps, src_w, src_h, src_bytes,
             player,
@@ -406,6 +414,11 @@ impl CutvApp {
             edit: None,
             help_open: false,
             recent_open: false,
+            insta,
+            setup_open: false, // decided below, once `st` is moved in
+            setup_step: 0,
+            setup_draft: UiProfile::default(),
+            setup_usage: None,
             prefs_open: false,
             prefs_tab: 0,
             quit_confirm: false,
@@ -433,7 +446,81 @@ impl CutvApp {
             zoom_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             mm_bounds: Rc::new(Cell::new(Rf { x: 0.0, y: 0.0, w: 1.0, h: 1.0 })),
             _frame_loop: frame_loop,
+        };
+        if app.insta { app.enter_insta_defaults(); }
+        app.init_setup();
+        app
+    }
+
+    // ── Setup checklist (19v) and UI profile helpers ──
+
+    /// First launch opens the checklist; an upgrade from 0.4.x gets a toast.
+    fn init_setup(&mut self) {
+        if self.insta {
+            debug!("setup: insta-cut window, checklist not shown");
+        } else if !self.settings.setup_done {
+            info!("setup: first launch, opening the setup checklist");
+            self.open_setup();
+        } else if self.settings.upgrade_notice {
+            info!("setup: upgraded settings, showing the customize hint");
+            self.toasts.push(Toast {
+                msg: "New: make CutV yours. Pick your tools and layout in Preferences > App > Customize layout.".into(),
+                ok: true, at: Instant::now(), reveal: None,
+            });
+            self.settings.upgrade_notice = false;
+            self.settings.setup_done = true;
+            self.mark_settings();
         }
+    }
+
+    fn open_setup(&mut self) {
+        self.prefs_open = false;
+        self.recent_open = false;
+        self.setup_draft = self.settings.ui;
+        self.setup_usage = None;
+        self.setup_step = 0;
+        self.setup_open = true;
+        debug!("setup: opened with {:?}", self.setup_draft);
+    }
+
+    /// Applies the draft (or keeps the current profile when skipped).
+    fn finish_setup(&mut self, apply: bool) {
+        let old = self.settings.ui;
+        if apply {
+            self.settings.ui = self.setup_draft;
+            info!("setup: applied {:?} (usage {:?})", self.settings.ui, self.setup_usage);
+        } else {
+            info!("setup: skipped, keeping {:?}", old);
+        }
+        let new = self.settings.ui;
+        if new.insta_menu != old.insta_menu || (!self.settings.setup_done && new.insta_menu) {
+            crate::shell::apply_insta_menu(new.insta_menu);
+        }
+        if new.panel != PanelSide::Hidden { self.panel_collapsed = false; }
+        if !new.zoom { self.zoom_fit(); }
+        self.settings.setup_done = true;
+        self.setup_open = false;
+        self.mark_settings();
+        self.status = if apply { "Layout saved. Change it any time in Preferences".into() } else { "Setup skipped".into() };
+    }
+
+    fn ui(&self) -> UiProfile { self.settings.ui }
+
+    fn tl_h(&self) -> f32 {
+        match self.ui().timeline { TimelineSize::Small => 46.0, TimelineSize::Medium => TL_H, TimelineSize::Large => 84.0 }
+    }
+
+    fn panel_w(&self) -> f32 {
+        match self.ui().density { Density::Comfortable => PANEL_W, Density::Compact => 260.0 }
+    }
+
+    fn bar_h(&self) -> f32 {
+        match self.ui().density { Density::Comfortable => 46.0, Density::Compact => 38.0 }
+    }
+
+    /// The side panel is on screen (not hidden by the profile, not folded with Tab).
+    fn panel_shown(&self) -> bool {
+        !self.insta && self.ui().panel != PanelSide::Hidden && !self.panel_collapsed
     }
 
     // ── Settings (16c) ────────────────────────────────────────────────────────
@@ -445,13 +532,17 @@ impl CutvApp {
 
     fn save_settings(&mut self) {
         let s = &mut self.settings;
-        s.speed = self.speed;
+        // Insta-cut runs at 1x with plain MP4 export (19u); don't let that
+        // overwrite the full editor's own speed and export options.
+        if !self.insta {
+            s.speed = self.speed;
+            s.set_export_opts(self.export_opts);
+        }
         s.keep_pitch = self.keep_pitch;
         s.muted = self.muted;
         s.volume = self.volume;
         s.panel_collapsed = self.panel_collapsed;
         s.folded_sections = self.folded.clone();
-        s.set_export_opts(self.export_opts);
         settings::save(s);
         self.settings_dirty = false;
     }
@@ -1302,6 +1393,11 @@ impl CutvApp {
             if key == "escape" { debug!("quit confirm dismissed"); self.quit_confirm = false; cx.notify(); }
             return;
         }
+        if self.setup_open {
+            // Esc skips the checklist (same as its Skip button); other keys are ignored.
+            if key == "escape" { debug!("setup skipped via Esc"); self.finish_setup(false); cx.notify(); }
+            return;
+        }
         if self.prefs_open {
             if key == "escape" { debug!("preferences closed via Esc"); self.prefs_open = false; cx.notify(); }
             return;
@@ -1319,6 +1415,19 @@ impl CutvApp {
             self.help_open = true;
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        // 19v: shortcuts of tools the user left unticked are off.
+        let ui = self.ui();
+        let blocked = match key {
+            "up" | "down" | "m" => !ui.volume,
+            "g" => !ui.gif && !self.insta, // Insta-cut always has Save GIF
+            "z" => !ui.zoom || self.insta,
+            "tab" => self.insta || ui.panel == PanelSide::Hidden,
+            _ => false,
+        };
+        if blocked {
+            debug!("key {key} ignored: tool hidden by the UI profile (insta={})", self.insta);
             return;
         }
         match key {
@@ -1402,6 +1511,10 @@ impl CutvApp {
         if dy == 0.0 { return; }
         let b = self.tl_bounds.get();
         if ev.modifiers.control {
+            if !self.ui().zoom || self.insta {
+                trace!("timeline wheel zoom ignored: zoom hidden by the UI profile");
+                return;
+            }
             let p = pt(ev.position);
             let anchor = self.timeline_t(p);
             let frac = ((p.x - b.x) / b.w.max(1.0)).clamp(0.0, 1.0) as f64;
@@ -1663,7 +1776,10 @@ impl Render for CutvApp {
         .absolute()
         .size_full();
 
-        let left = div()
+        // 19u/19v: what the left column shows depends on the window mode and
+        // the user's setup checklist.
+        let ui = self.ui();
+        let mut left = div()
             .relative()
             .flex_1()
             .min_w(px(200.0))
@@ -1674,14 +1790,26 @@ impl Render for CutvApp {
             .child(hsep())
             .child(self.render_video(cx))
             .child(hsep())
-            .child(self.render_timecodes(cx))
-            .child(self.render_minimap(cx))
-            .child(self.render_timeline(cx));
+            .child(self.render_timecodes(cx));
+        if ui.zoom && !self.insta { left = left.child(self.render_minimap(cx)); }
+        left = left.child(self.render_timeline(cx));
+        if self.insta {
+            left = left.child(self.render_insta_bar(cx));
+        } else if !self.panel_shown() {
+            // No side panel: the CUT / GIF buttons sit under the timeline.
+            left = left.child(div().flex_none().px(px(10.0)).pb(px(8.0)).child(self.render_actions(cx)));
+        }
 
-        let mut main_row = div().flex_1().min_h(px(100.0)).w_full().flex().flex_row().child(left);
-        if !self.panel_collapsed {
-            main_row = main_row.child(div().w(px(1.0)).h_full().flex_none().bg(c(SEP_CLR)))
-                .child(self.render_panel(cx));
+        let mut main_row = div().flex_1().min_h(px(100.0)).w_full().flex().flex_row();
+        if self.panel_shown() {
+            let sep = div().w(px(1.0)).h_full().flex_none().bg(c(SEP_CLR));
+            main_row = if ui.panel == PanelSide::Left {
+                main_row.child(self.render_panel(cx)).child(sep).child(left)
+            } else {
+                main_row.child(left).child(sep).child(self.render_panel(cx))
+            };
+        } else {
+            main_row = main_row.child(left);
         }
 
         let mut root = div()
@@ -1713,6 +1841,7 @@ impl Render for CutvApp {
         if !self.toasts.is_empty() { root = root.child(self.render_toasts(cx)); }
         if self.help_open { root = root.child(self.render_help(cx)); }
         if self.prefs_open { root = root.child(self.render_prefs(cx)); }
+        if self.setup_open { root = root.child(self.render_setup(cx)); }
         if self.quit_confirm { root = root.child(self.render_quit_confirm(cx)); }
         if self.file_hover {
             root = root.child(
@@ -1940,7 +2069,8 @@ impl CutvApp {
         // 16j: hover preview of the nearest thumbnail, pinned to the bottom
         // of the video area right above the timeline.
         if let Some(ht) = self.hover_t
-            && self.drag.is_none() {
+            && self.drag.is_none()
+            && self.ui().thumbs {
             // 18g: the filmstrip frame wins whenever it is closer in time than the nearest strip thumb.
             let thumb = self.thumbs.iter().min_by(|a, b| (a.0 - ht).abs().total_cmp(&(b.0 - ht).abs()));
             let fs = self.hover_img.as_ref().map(|(_, i)| (self.hover_img_t, i));
@@ -2011,7 +2141,7 @@ impl CutvApp {
         let zoomed = self.tl_zoom > 1.0;
         // Strip tiles keep the source aspect ratio (17h).
         let thumb_w = THUMB_H * self.src_w as f32 / self.src_h.max(1) as f32;
-        let thumbs = if zoomed { self.zoom_tiles(start, vd, thumb_w) } else { self.thumbs.clone() };
+        let thumbs = if !self.ui().thumbs { Vec::new() } else if zoomed { self.zoom_tiles(start, vd, thumb_w) } else { self.thumbs.clone() };
 
         let paint = canvas(
             move |b: Bounds<Pixels>, _, _| { bounds_cell.set(Rf::from_bounds(b)); },
@@ -2059,7 +2189,7 @@ impl CutvApp {
             .id("timeline")
             .relative()
             .flex_none()
-            .h(px(TL_H))
+            .h(px(self.tl_h()))
             .w_full()
             .cursor(CursorStyle::PointingHand)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, ev: &MouseDownEvent, _, cx| {
@@ -2148,8 +2278,9 @@ impl CutvApp {
                 .child(self.field("tc_in", EditTarget::In, fmt_tc(self.in_t), C_IN, 100.0, cx)))
             .child(div().flex_none().flex().items_center().gap(px(10.0))
                 .child(self.field("tc_cur", EditTarget::Cur, fmt_tc(self.cur_t), TXT, 104.0, cx))
-                .child(self.render_zoom(cx))
-                .child(div().w(px(44.0)).text_size(px(10.0)).text_color(c(TXT_DIM)).child(zoom)))
+                .when(self.ui().zoom && !self.insta, |d| d
+                    .child(self.render_zoom(cx))
+                    .child(div().w(px(44.0)).text_size(px(10.0)).text_color(c(TXT_DIM)).child(zoom))))
             .child(div().flex_1().flex_basis(px(0.0)).flex().items_center().justify_end().gap(px(4.0))
                 .child(div().text_size(px(11.0)).text_color(c(C_OUT)).child("OUT"))
                 .child(self.field("tc_out", EditTarget::Out, fmt_tc(self.out_t), C_OUT, 100.0, cx))
@@ -2173,13 +2304,15 @@ impl CutvApp {
                     cx.notify();
                 })));
 
-        let open = open.child(ibtn("t_prefs", "settings", "", TXT, 32.0, "Preferences").px(px(8.0)).ml(px(4.0))
+        let open = open.when(!self.insta, |o| o.child(ibtn("t_prefs", "settings", "", TXT, 32.0, "Preferences").px(px(8.0)).ml(px(4.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 debug!("preferences opened");
                 this.recent_open = false;
                 this.prefs_open = true;
                 cx.notify();
-            })));
+            }))));
+        let ui = self.ui();
+        let step = ui.frame_step && !self.insta;
 
         let center = div().flex().items_center().gap(px(4.0))
             .child(ibtn("t_start", "skip-start", "", TXT, 32.0, "Go to start").on_click(cx.listener(|this, _, _, cx| {
@@ -2188,17 +2321,17 @@ impl CutvApp {
             .child(ibtn("t_back5", "rewind", "", TXT, 32.0, "Back 5 s  (←)").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: -5s"); this.nudge(-5.0); cx.notify();
             })))
-            .child(ibtn("t_back1", "step-back", "1f", TXT, 32.0, "Previous frame  (,  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .when(step, |d| d.child(ibtn("t_back1", "step-back", "1f", TXT, 32.0, "Previous frame  (,  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 debug!("transport: -1f pressed"); this.btn_hold_dir = -1; cx.notify();
-            })))
+            }))))
             .child(
                 ibtn("t_play", if playing { "pause" } else { "play" }, if playing { "Pause" } else { "Play" }, TXT, 32.0, "Play / pause  (Space)")
                     .w(px(88.0)).text_size(px(13.0)).font_weight(FontWeight::BOLD)
                     .on_click(cx.listener(|this, _, _, cx| { this.toggle_play(); cx.notify(); })),
             )
-            .child(ibtn("t_fwd1", "step-forward", "1f", TXT, 32.0, "Next frame  (.  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            .when(step, |d| d.child(ibtn("t_fwd1", "step-forward", "1f", TXT, 32.0, "Next frame  (.  hold to repeat)").on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 debug!("transport: +1f pressed"); this.btn_hold_dir = 1; cx.notify();
-            })))
+            }))))
             .child(ibtn("t_fwd5", "fast-forward", "", TXT, 32.0, "Forward 5 s  (→)").on_click(cx.listener(|this, _, _, cx| {
                 debug!("transport: +5s"); this.nudge(5.0); cx.notify();
             })))
@@ -2207,7 +2340,7 @@ impl CutvApp {
             })));
 
         let right = div().flex().items_center().gap(px(4.0))
-            .child(ibtn("t_mute", mute_lbl, "", mute_fg, 32.0, "Mute  (M)")
+            .when(ui.volume, |d| d.child(ibtn("t_mute", mute_lbl, "", mute_fg, 32.0, "Mute  (M)")
                 .on_click(cx.listener(|this, _, _, cx| { this.toggle_mute(); cx.notify(); })))
             .child(div().id("vol").w(px(80.0)).h(px(20.0)).cursor(CursorStyle::PointingHand)
                 .tooltip(tip(format!("Volume {:.0}%  (↑ / ↓)", self.volume * 100.0)))
@@ -2217,15 +2350,15 @@ impl CutvApp {
                     this.volume_from_slider(pt(ev.position));
                     cx.notify();
                 }))
-                .child(slider(vb, vol_frac)))
+                .child(slider(vb, vol_frac))))
             .child(btn("t_help", "?", TXT, 32.0, "Keyboard shortcuts  (? / F1)")
                 .on_click(cx.listener(|this, _, _, cx| { debug!("help button"); this.help_open = true; cx.notify(); })))
-            .child(ibtn("t_panel", if self.panel_collapsed { "panel-left" } else { "panel-right" }, "Panel", TXT_DIM, 32.0, "Show / hide the side panel  (Tab)")
-                .on_click(cx.listener(|this, _, _, cx| { this.toggle_panel(); cx.notify(); })));
+            .when(!self.insta && ui.panel != PanelSide::Hidden, |d| d.child(ibtn("t_panel", if self.panel_collapsed { "panel-left" } else { "panel-right" }, "Panel", TXT_DIM, 32.0, "Show / hide the side panel  (Tab)")
+                .on_click(cx.listener(|this, _, _, cx| { this.toggle_panel(); cx.notify(); }))));
 
         div()
             .flex_none()
-            .h(px(46.0))
+            .h(px(self.bar_h()))
             .w_full()
             .px(px(8.0))
             .flex()
@@ -2248,12 +2381,14 @@ impl CutvApp {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child({ let b = self.render_trim(cx).into_any_element(); self.foldable("Trim", b, cx) })
-            .child({ let b = self.render_speed(cx).into_any_element(); self.foldable("Speed", b, cx) })
-            .child({ let b = self.render_crop(cx).into_any_element(); self.foldable("Crop", b, cx) })
-            .child({ let b = self.render_export(cx).into_any_element(); self.foldable("Export", b, cx) })
-            .child(self.render_jobs(cx));
-        div().w(px(PANEL_W)).flex_none().h_full().bg(c(BG_PNL)).flex().flex_col()
+            .child({ let b = self.render_trim(cx).into_any_element(); self.foldable("Trim", b, cx) });
+        // 19v: unticked tools are left out of the panel.
+        let ui = self.ui();
+        let sections = if ui.speed { sections.child({ let b = self.render_speed(cx).into_any_element(); self.foldable("Speed", b, cx) }) } else { sections };
+        let sections = if ui.crop { sections.child({ let b = self.render_crop(cx).into_any_element(); self.foldable("Crop", b, cx) }) } else { sections };
+        let sections = if ui.export_opts || ui.gif { sections.child({ let b = self.render_export(cx).into_any_element(); self.foldable("Export", b, cx) }) } else { sections };
+        let sections = if ui.export_list { sections.child(self.render_jobs(cx)) } else { sections };
+        div().w(px(self.panel_w())).flex_none().h_full().bg(c(BG_PNL)).flex().flex_col()
             .child(sections)
             .child(div().flex_none().px(px(12.0)).pb(px(12.0))
                 .border_t_1().border_color(c(BG_DRK))
@@ -2274,11 +2409,11 @@ impl CutvApp {
                         .text_size(px(14.0)).font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| { debug!("CUT clicked"); this.do_cut(); cx.notify(); })))
                     .child(size_lbl(video_size)))
-                .child(div().w(px(90.0)).flex().flex_col().gap(px(2.0))
+                .when(self.ui().gif, |d| d.child(div().w(px(90.0)).flex().flex_col().gap(px(2.0))
                     .child(btn("gif", "GIF", TXT, 40.0, "Export IN → OUT as an animated GIF  (G)")
                         .text_size(px(14.0)).font_weight(FontWeight::BOLD)
                         .on_click(cx.listener(|this, _, _, cx| { debug!("GIF clicked"); this.do_gif(); cx.notify(); })))
-                    .child(size_lbl(gif_size)))
+                    .child(size_lbl(gif_size))))
     }
 
     fn render_trim(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2589,7 +2724,7 @@ impl CutvApp {
     }
 
     fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let right = if self.panel_collapsed { 12.0 } else { PANEL_W + 12.0 };
+        let right = if self.panel_shown() && self.ui().panel == PanelSide::Right { self.panel_w() + 12.0 } else { 12.0 };
         let mut col = div().absolute().right(px(right)).bottom(px(80.0)).w(px(320.0)).flex().flex_col().gap(px(6.0));
         for (i, t) in self.toasts.iter().enumerate() {
             let mut toast = div().id(("toast", i)).occlude().p(px(10.0)).rounded(px(4.0))
@@ -2611,7 +2746,17 @@ impl CutvApp {
 
     fn render_help(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap(px(3.0));
-        for (k, d) in SHORTCUTS {
+        let ui = self.ui();
+        // 19v: list only the shortcuts of tools that are on screen.
+        let shown = |k: &str| match k {
+            "↑ / ↓" | "M" => ui.volume,
+            "G" => ui.gif || self.insta,
+            "Ctrl + wheel" | "Z / Shift + Z" => ui.zoom && !self.insta,
+            "Tab" => !self.insta && ui.panel != PanelSide::Hidden,
+            "Shift + drag" => ui.crop && !self.insta,
+            _ => true,
+        };
+        for (k, d) in SHORTCUTS.iter().filter(|(k, _)| shown(k)) {
             list = list.child(div().flex().gap(px(12.0)).text_size(px(13.0))
                 .child(div().w(px(130.0)).flex_none().font_family(MONO).text_color(c(C_IN)).child(*k))
                 .child(div().child(*d)));
@@ -2742,6 +2887,9 @@ impl CutvApp {
                             this.status = "Recent files cleared".into();
                             cx.notify();
                         }))))
+                    .child(label("Layout"))
+                    .child(row().child(btn("p_customize", "Customize layout", TXT, 22.0, "Pick your tools and layout again (\"Make CutV yours\")")
+                        .on_click(cx.listener(|this, _, _, cx| { info!("prefs: customize layout"); this.open_setup(); cx.notify(); }))))
                     .child(label("Troubleshooting"))
                     .child(row().child(btn("p_open_logs", "Open log folder", TXT, 22.0, "Session logs (newest 10) to attach to a bug report")
                         .on_click(cx.listener(|this, _, _, cx| {
@@ -2791,6 +2939,164 @@ impl CutvApp {
                 .child(tabs)
                 .child(body)
                 .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child("Esc or click outside to close.")))
+    }
+
+    /// Insta-cut bottom bar (19u): Save MP4 / Save GIF with size estimates,
+    /// and a way out to the full editor.
+    fn render_insta_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, est_video, est_gif) = self.estimate();
+        let video_size = est_video.map_or("~ ?".to_string(), |b| format!("~{}", fmt_bytes(b)));
+        let gif_size = format!("~{}", fmt_bytes(est_gif));
+        let size_lbl = |s: String| div().text_size(px(11.0)).text_color(c(TXT_DIM)).font_family(MONO).child(s);
+        div().flex_none().px(px(10.0)).py(px(8.0)).flex().items_end().gap(px(8.0))
+            .child(div().flex_1().flex().flex_col().gap(px(2.0))
+                .child(ibtn("insta_mp4", "scissors", "Save MP4", 0x111111, 40.0, "Save IN → OUT as an MP4 (H.264 + AAC)  (Enter)")
+                    .bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
+                    .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                    .on_click(cx.listener(|this, _, _, cx| { debug!("insta: Save MP4 clicked"); this.do_cut(); cx.notify(); })))
+                .child(size_lbl(video_size)))
+            .child(div().flex_1().flex().flex_col().gap(px(2.0))
+                .child(btn("insta_gif", "Save GIF", TXT, 40.0, "Save IN → OUT as an animated GIF  (G)")
+                    .text_size(px(14.0)).font_weight(FontWeight::BOLD)
+                    .on_click(cx.listener(|this, _, _, cx| { debug!("insta: Save GIF clicked"); this.do_gif(); cx.notify(); })))
+                .child(size_lbl(gif_size)))
+            .child(btn("insta_full", "Open in full editor", TXT_DIM, 40.0, "Keep this video and IN / OUT, switch to the full CutV window")
+                .on_click(cx.listener(|this, _, window, cx| { this.leave_insta(window); cx.notify(); })))
+    }
+
+    /// Insta-cut → full editor (19u): restores the editor's own speed and
+    /// export settings and maximizes the window; IN / OUT and position stay.
+    fn leave_insta(&mut self, window: &mut Window) {
+        info!("insta: switching to the full editor");
+        self.insta = false;
+        self.speed = self.settings.speed;
+        if (self.speed - 1.0).abs() > 1e-6 { self.player.set_speed(self.speed); }
+        self.export_opts = self.settings.export_opts();
+        window.set_window_title(&format!("CutV v{}  —  {}", updater::VERSION, file_name(&self.path)));
+        if !window.is_maximized() { window.zoom_window(); }
+        if !self.settings.setup_done { self.open_setup(); }
+    }
+
+    /// Editor → Insta-cut defaults (19u): 1x speed, no crop, plain MP4 export.
+    /// The editor's own settings stay in `settings` (see `save_settings`).
+    fn enter_insta_defaults(&mut self) {
+        debug!("insta: speed 1x, no crop, normalized MP4 export");
+        if (self.speed - 1.0).abs() > 1e-6 { self.player.set_speed(1.0); }
+        self.speed = 1.0;
+        self.crop_rect = None;
+        self.crop_mode = false;
+        self.export_opts = crate::export::ExportOpts::default();
+    }
+
+    /// "Make CutV yours" (19v): what you do → tools → layout.
+    fn render_setup(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = self.setup_draft;
+        let step = self.setup_step;
+        let h2 = |t: &'static str| div().text_size(px(13.0)).font_weight(FontWeight::BOLD).mt(px(6.0)).child(t);
+        let note = |t: &'static str| div().text_size(px(12.0)).text_color(c(TXT_DIM)).child(t);
+        let tool = |id: &'static str, label: &'static str, on: bool, help: &'static str, get: fn(&mut UiProfile) -> &mut bool| {
+            checkbox(id, label, on, help).on_click(cx.listener(move |this, _, _, cx| {
+                let f = get(&mut this.setup_draft);
+                *f = !*f;
+                debug!("setup: {id} -> {}", *f);
+                cx.notify();
+            }))
+        };
+
+        let body = match step {
+            0 => {
+                let mut list = div().flex().flex_col().gap(px(6.0));
+                for (i, u) in Usage::ALL.into_iter().enumerate() {
+                    list = list.child(chip(("setup_use", i), u.label(), self.setup_usage == Some(u)).py(px(6.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.setup_usage = Some(u);
+                            this.setup_draft = u.preset(this.setup_draft);
+                            info!("setup: usage {u:?} -> {:?}", this.setup_draft);
+                            cx.notify();
+                        })));
+                }
+                div().flex().flex_col().gap(px(8.0))
+                    .child(h2("What do you mostly do?"))
+                    .child(note("This only pre-ticks the next step. You can change every tick."))
+                    .child(list)
+                    .into_any_element()
+            }
+            1 => div().flex().flex_col().gap(px(7.0))
+                .child(h2("Which tools do you want?"))
+                .child(note("Trim (IN / OUT and CUT) is always on. Unticked tools are hidden and their shortcuts are off."))
+                .child(tool("su_speed", "Speed (slow motion, fast forward)", d.speed, "Speed section in the side panel", |p| &mut p.speed))
+                .child(tool("su_crop", "Crop with aspect presets", d.crop, "Crop section in the side panel", |p| &mut p.crop))
+                .child(tool("su_gif", "GIF export", d.gif, "GIF button and G", |p| &mut p.gif))
+                .child(tool("su_opts", "Export options (fps, bitrate, resolution, normalize)", d.export_opts, "Export section in the side panel", |p| &mut p.export_opts))
+                .child(tool("su_zoom", "Timeline zoom and minimap", d.zoom, "Zoom controls, minimap, Z and Ctrl + wheel", |p| &mut p.zoom))
+                .child(tool("su_thumbs", "Thumbnails and hover preview", d.thumbs, "Thumbnail strip on the timeline and the preview card", |p| &mut p.thumbs))
+                .child(tool("su_step", "Frame-step buttons", d.frame_step, "1f buttons in the top row (the , and . keys always work)", |p| &mut p.frame_step))
+                .child(tool("su_vol", "Volume and mute", d.volume, "Volume slider, mute button, ↑ / ↓ and M", |p| &mut p.volume))
+                .child(tool("su_jobs", "Export list", d.export_list, "Running and finished exports in the side panel", |p| &mut p.export_list))
+                .child(tool("su_insta", "Insta-cut in the right-click menu", d.insta_menu, "Adds \"Insta-cut with CutV\" to Explorer's right-click menu for videos", |p| &mut p.insta_menu))
+                .into_any_element(),
+            _ => {
+                let pick = |id: &'static str, i: usize, label: &'static str, sel: bool, set: fn(&mut UiProfile)| {
+                    chip((id, i), label, sel).on_click(cx.listener(move |this, _, _, cx| {
+                        set(&mut this.setup_draft);
+                        debug!("setup: {id}[{i}] -> {label}");
+                        cx.notify();
+                    }))
+                };
+                div().flex().flex_col().gap(px(6.0))
+                    .child(h2("Side panel"))
+                    .child(row()
+                        .child(pick("su_panel", 0, "Right", d.panel == PanelSide::Right, |p| p.panel = PanelSide::Right))
+                        .child(pick("su_panel", 1, "Left", d.panel == PanelSide::Left, |p| p.panel = PanelSide::Left))
+                        .child(pick("su_panel", 2, "Hidden (buttons under the timeline)", d.panel == PanelSide::Hidden, |p| p.panel = PanelSide::Hidden)))
+                    .child(h2("Spacing"))
+                    .child(row()
+                        .child(pick("su_dens", 0, "Comfortable", d.density == Density::Comfortable, |p| p.density = Density::Comfortable))
+                        .child(pick("su_dens", 1, "Compact", d.density == Density::Compact, |p| p.density = Density::Compact)))
+                    .child(h2("Timeline height"))
+                    .child(row()
+                        .child(pick("su_tl", 0, "Small", d.timeline == TimelineSize::Small, |p| p.timeline = TimelineSize::Small))
+                        .child(pick("su_tl", 1, "Medium", d.timeline == TimelineSize::Medium, |p| p.timeline = TimelineSize::Medium))
+                        .child(pick("su_tl", 2, "Large", d.timeline == TimelineSize::Large, |p| p.timeline = TimelineSize::Large)))
+                    .child(h2("Open videos in"))
+                    .child(row()
+                        .child(pick("su_open", 0, "Full editor", d.open_in == OpenIn::Editor, |p| p.open_in = OpenIn::Editor))
+                        .child(pick("su_open", 1, "Insta-cut", d.open_in == OpenIn::Insta, |p| p.open_in = OpenIn::Insta)))
+                    .into_any_element()
+            }
+        };
+
+        let mut nav = div().flex().items_center().gap(px(8.0))
+            .child(btn("su_skip", "Skip", TXT_DIM, 30.0, "Keep everything as it is  (Esc)")
+                .on_click(cx.listener(|this, _, _, cx| { this.finish_setup(false); cx.notify(); })))
+            .child(div().flex_1().text_size(px(11.0)).text_color(c(TXT_DIM)).child(format!("Step {} of 3", step + 1)));
+        if step > 0 {
+            nav = nav.child(btn("su_back", "Back", TXT, 30.0, "Previous step")
+                .on_click(cx.listener(|this, _, _, cx| { this.setup_step -= 1; debug!("setup: step {}", this.setup_step); cx.notify(); })));
+        }
+        nav = if step < 2 {
+            nav.child(btn("su_next", "Next", 0x111111, 30.0, "Next step").bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
+                .on_click(cx.listener(|this, _, _, cx| { this.setup_step += 1; debug!("setup: step {}", this.setup_step); cx.notify(); })))
+        } else {
+            nav.child(btn("su_done", "Done", 0x111111, 30.0, "Save this layout").bg(c(0xeeeeee)).hover(|s| s.bg(c(0xffffff)))
+                .on_click(cx.listener(|this, _, _, cx| { this.finish_setup(true); cx.notify(); })))
+        };
+
+        div()
+            .id("setup_backdrop")
+            .occlude()
+            .absolute()
+            .size_full()
+            .bg(rgba(0x000000b0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(div().id("setup_card").w(px(520.0)).max_h(px(620.0)).overflow_y_scroll()
+                .p(px(18.0)).bg(c(BG)).border_1().border_color(c(0x333333)).rounded(px(6.0))
+                .flex().flex_col().gap(px(12.0))
+                .child(div().text_size(px(18.0)).font_weight(FontWeight::BOLD).child("Make CutV yours"))
+                .child(body)
+                .child(nav))
     }
 
     fn render_quit_confirm(&self, cx: &mut Context<Self>) -> impl IntoElement {

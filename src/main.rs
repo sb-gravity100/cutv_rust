@@ -25,7 +25,7 @@ mod updater;
 mod util;
 
 use anyhow::{ensure, Result};
-use log::debug;
+use log::{debug, info};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -201,7 +201,7 @@ fn main() {
 }
 
 fn run(log_path: Option<&Path>) -> Result<()> {
-    let path = resolve_path()?;
+    let (path, insta_flag) = resolve_path()?;
     let info = probe::probe_video(&path)?;
 
     const MAX_W: u32 = 640;
@@ -226,9 +226,17 @@ fn run(log_path: Option<&Path>) -> Result<()> {
         .map(|i| Arc::new(i.to_rgba8()))
         .map_err(|e| log::warn!("window icon decode failed: {e}"))
         .ok();
-    let title = format!("CutV v{}  —  {filename}", updater::VERSION);
     // Restore size: the last window size (16c), else the probed display size.
     let st = settings::load();
+    // Insta-cut (19u): from the right-click entry (`--insta`), or every open
+    // when the setup checklist picked "open videos in Insta-cut".
+    let insta = insta_flag || st.ui.open_in == settings::OpenIn::Insta;
+    info!("window mode: {} (flag={insta_flag}, open_in={:?})", if insta { "insta-cut" } else { "editor" }, st.ui.open_in);
+    let title = if insta {
+        format!("Insta-cut · CutV v{}  —  {filename}", updater::VERSION)
+    } else {
+        format!("CutV v{}  —  {filename}", updater::VERSION)
+    };
     let (init_w, init_h) = match (st.window_w, st.window_h) {
         (Some(w), Some(h)) if w >= 360.0 && h >= 280.0 => { debug!("restore size from settings: {w}x{h}"); (w, h) }
         _ => (dw as f32 + 300.0, dh as f32 + 255.0),
@@ -238,9 +246,14 @@ fn run(log_path: Option<&Path>) -> Result<()> {
         debug!("gpui app launched");
         // Restore size = the probed display size; the window opens maximized
         // (same as the egui build's post-launch Maximized command).
-        let bounds = Bounds::centered(None, size(px(init_w), px(init_h)), cx);
+        let window_bounds = if insta {
+            // Compact, not maximized: a quick cut shouldn't take over the screen.
+            WindowBounds::Windowed(Bounds::centered(None, size(px(760.0), px(540.0)), cx))
+        } else {
+            WindowBounds::Maximized(Bounds::centered(None, size(px(init_w), px(init_h)), cx))
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Maximized(bounds)),
+            window_bounds: Some(window_bounds),
             titlebar: Some(TitlebarOptions { title: Some(title.clone().into()), ..Default::default() }),
             window_min_size: Some(size(px(360.0), px(280.0))),
             is_resizable: true,
@@ -250,7 +263,7 @@ fn run(log_path: Option<&Path>) -> Result<()> {
         let (path, info) = (path.clone(), info.clone());
         cx.open_window(options, move |window, cx| {
             cx.new(|cx| app::CutvApp::new(
-                path, info.duration, info.fps, info.width, info.height, window, cx,
+                path, info.duration, info.fps, info.width, info.height, insta, window, cx,
             ))
         })
         .detach_and_log_err(cx);
@@ -267,12 +280,15 @@ fn run(log_path: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
-fn resolve_path() -> Result<String> {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() > 1 {
-        let p = &args[1];
+/// The video to open and whether `--insta` (Insta-cut, 19u) was passed.
+fn resolve_path() -> Result<(String, bool)> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let insta = args.iter().any(|a| a == "--insta");
+    args.retain(|a| a != "--insta");
+    debug!("args: {args:?} insta={insta}");
+    if let Some(p) = args.first() {
         ensure!(Path::new(p).exists(), "file not found: {p}");
-        return Ok(p.clone());
+        return Ok((p.clone(), insta));
     }
 
     // Auto-detect most recently modified video in cwd
@@ -295,7 +311,7 @@ fn resolve_path() -> Result<String> {
         Some(f) => {
             let path = f.path().to_string_lossy().to_string();
             eprintln!("Opening: {}", f.file_name().to_string_lossy());
-            Ok(path)
+            Ok((path, insta))
         }
         // Nothing in cwd (e.g. `cutv` from home, Start menu): ask instead of erroring.
         None => {
@@ -305,7 +321,7 @@ fn resolve_path() -> Result<String> {
                 .add_filter("Video", &exts)
                 .pick_file()
             {
-                Some(p) => Ok(p.to_string_lossy().to_string()),
+                Some(p) => Ok((p.to_string_lossy().to_string(), insta)),
                 None => {
                     debug!("file picker cancelled, exiting");
                     std::process::exit(0);
