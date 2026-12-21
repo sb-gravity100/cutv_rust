@@ -1,3 +1,6 @@
+### `60e9c04` · 2026-12-21 · feat(prefs): Open log folder button in App behaviour (19e)
+- `src/app.rs`
+
 ### `3c8a545` · 2026-12-21 · docs: per-session logs and panic hook in README, CLAUDE, FILE_INDEX, PHASES (19d, 19e)
 - `README.md`
 - `CLAUDE.md`
