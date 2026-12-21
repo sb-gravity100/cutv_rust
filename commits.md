@@ -1,3 +1,6 @@
+### `5c53390` · 2026-12-21 · docs: replace the stale Copilot instructions with pointers to the current docs (19n)
+- `.github/copilot-instructions.md`
+
 ### `0a70c2b` · 2026-12-21 · docs: FILE_INDEX entries for export_check and the moved mpv spike (19n)
 - `FILE_INDEX.md`
 
