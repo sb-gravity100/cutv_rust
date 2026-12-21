@@ -1,3 +1,6 @@
+### `45942b1` · 2026-12-21 · fix(ui): half-frame tolerance when skipping the release seek
+- `src/app.rs`
+
 ### `6b13842` · 2026-12-21 · docs: note the double-seek fix (19w)
 - `PHASES.md`
 
