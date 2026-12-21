@@ -1,3 +1,6 @@
+### `0af7bd0` · 2026-12-21 · feat(release): stage FFmpeg and VC++ runtime DLLs next to the exe via a PE import walk (19a)
+- `scripts/release.mjs`
+
 ### `4660b58` · 2026-12-21 · docs: note Open log folder (19e)
 - `PHASES.md`
 - `FILE_INDEX.md`
