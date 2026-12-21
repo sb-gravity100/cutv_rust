@@ -109,7 +109,7 @@ function publish({ tag }, notes, assets) {
   run("git", ["push", "origin", "HEAD:main"], { inherit: true });
   run("git", ["push", "origin", `refs/tags/${tag}`], { inherit: true });
   log("creating GitHub release", { tag });
-  run("gh", ["release", "create", tag, "--repo", REPO, "--verify-tag", "--title", `CUTV ${tag}`, "--notes", notes, ...assets], { inherit: true });
+  run("gh", ["release", "create", tag, "--repo", REPO, "--verify-tag", "--title", `CutV ${tag}`, "--notes", notes, ...assets], { inherit: true });
   log("published", { url: `https://github.com/${REPO}/releases/tag/${tag}` });
 }
 

@@ -3,7 +3,7 @@
 ; Built by scripts/release.mjs, which passes /DAppVersion=<Cargo.toml version>.
 ; Installs per-user (no UAC prompt), so the in-app updater can run it with
 ; /VERYSILENT and nothing pops up (src/updater.rs).
-#define AppName "CUTV"
+#define AppName "CutV"
 #ifndef AppVersion
   #error Pass /DAppVersion=x.y.z (npm run release does this)
 #endif
@@ -30,8 +30,8 @@ ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a desktop shortcut"; Flags: unchecked
-Name: "contextmenu"; Description: "Add ""Cut with CUTV"" to the Explorer right-click menu for videos"
-Name: "addtopath"; Description: "Add CUTV to PATH (run ""cutv <video>"" from a terminal)"
+Name: "contextmenu"; Description: "Add ""Cut with CutV"" to the Explorer right-click menu for videos"
+Name: "addtopath"; Description: "Add CutV to PATH (run ""cutv <video>"" from a terminal)"
 
 [Files]
 Source: "..\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
@@ -42,19 +42,19 @@ Source: "cutv.cmd"; DestDir: "{app}"; Flags: ignoreversion
 ; HKA = HKCU for a per-user install, HKLM for an all-users one. Silent updates
 ; keep the user's original task choice (UsePreviousTasks defaults to yes).
 [Registry]
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CUTV"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CutV"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\CutWithCUTV"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\CutWithCUTV\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CUTV"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CutV"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\CutWithCUTV"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\CutWithCUTV\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CUTV"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CutV"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\CutWithCUTV"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\CutWithCUTV\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CUTV"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CutV"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\CutWithCUTV"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\CutWithCUTV\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: contextmenu
-Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CUTV"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithCUTV"; ValueType: string; ValueData: "Cut with CutV"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithCUTV"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#AppExe}"",0"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\CutWithCUTV\command"; ValueType: string; ValueData: """{app}\{#AppExe}"" ""%1"""; Tasks: contextmenu
 

@@ -1,4 +1,4 @@
-// CUTV main view (GPUI). One `CutvApp` entity owns all playback/UI state;
+// CutV main view (GPUI). One `CutvApp` entity owns all playback/UI state;
 // `render()` rebuilds the element tree from it each frame. A frame loop
 // (`spawn_in` + 8 ms timer, see `new`) polls the `Player`, proxy/thumbnail/
 // export threads and calls `cx.notify()` only when something changed.
@@ -948,7 +948,7 @@ impl CutvApp {
         self.show_scrub = false;
         self.scrub_dirty = false;
 
-        window.set_window_title(&format!("CUTV v{}  —  {}", updater::VERSION, file_name(&path)));
+        window.set_window_title(&format!("CutV v{}  —  {}", updater::VERSION, file_name(&path)));
         self.settings.push_recent(&path);
         self.mark_settings();
 
@@ -2779,7 +2779,7 @@ impl CutvApp {
                 .child(div().flex().justify_end().gap(px(8.0))
                     .child(btn("quit_keep", "Keep exporting", TXT, 30.0, "Close this and keep the export running  (Esc)")
                         .on_click(cx.listener(|this, _, _, cx| { debug!("quit: keep exporting"); this.quit_confirm = false; cx.notify(); })))
-                    .child(btn("quit_anyway", "Quit anyway", C_OUT, 30.0, "Cancel the export and close CUTV")
+                    .child(btn("quit_anyway", "Quit anyway", C_OUT, 30.0, "Cancel the export and close CutV")
                         .on_click(cx.listener(|this, _, window, cx| {
                             info!("quit confirmed during export: cancelling and closing");
                             if let Some(i) = this.active_job { this.cancel_job(i); }

@@ -1,5 +1,5 @@
 // GUI subsystem: no console window on a standalone launch (double-click,
-// context-menu "Cut with CUTV", drag-a-file-onto-the-exe). Only affects
+// context-menu "Cut with CutV", drag-a-file-onto-the-exe). Only affects
 // launches with no existing console to attach to — running via `cargo run`
 // or `cutv.bat` from an already-open terminal still inherits that
 // terminal's stdout/stderr, so `debug!`/`RUST_LOG` logging is unaffected
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
         .map(|i| Arc::new(i.to_rgba8()))
         .map_err(|e| log::warn!("window icon decode failed: {e}"))
         .ok();
-    let title = format!("CUTV v{}  —  {filename}", updater::VERSION);
+    let title = format!("CutV v{}  —  {filename}", updater::VERSION);
     // Restore size: the last window size (16c), else the probed display size.
     let st = settings::load();
     let (init_w, init_h) = match (st.window_w, st.window_h) {
