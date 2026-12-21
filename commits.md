@@ -1,3 +1,6 @@
+### `10490d6` · 2026-12-21 · feat(settings): UiProfile, usage presets and setup_done for the setup checklist (19v)
+- `src/settings.rs`
+
 ### `22c603d` · 2026-12-21 · docs: plan the in-app setup checklist (19v)
 - `PLAN.md`
 - `PHASES.md`
