@@ -1,3 +1,8 @@
+### `26f38f6` · 2026-12-21 · docs: drop yt-dlp URL support for good (19s)
+- `PLAN.md`
+- `PHASES.md`
+- `FILE_INDEX.md`
+
 ### `f963cd7` · 2026-12-21 · docs: record code-signing decision (19i)
 - `PLAN.md`
 - `PHASES.md`
