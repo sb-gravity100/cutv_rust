@@ -1,3 +1,6 @@
+### `bbf754a` · 2026-12-21 · fix(ui): a timeline click seeks once, not on both press and release
+- `src/app.rs`
+
 ### `c82a352` · 2026-12-21 · docs: proxy ownership and segment fallback fixes in PLAN and FILE_INDEX
 - `PLAN.md`
 - `FILE_INDEX.md`
