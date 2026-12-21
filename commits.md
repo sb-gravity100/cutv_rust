@@ -1,3 +1,7 @@
+### `a1dcbe2` · 2026-12-21 · docs: generated THIRD_PARTY_NOTICES.md and THIRD_PARTY_LICENSES.txt (19b)
+- `THIRD_PARTY_NOTICES.md`
+- `THIRD_PARTY_LICENSES.txt`
+
 ### `c74b2bf` · 2026-12-21 · feat(release): gen-notices script for third-party notices and license texts (19b)
 - `scripts/gen-notices.mjs`
 - `package.json`
