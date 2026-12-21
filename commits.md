@@ -1,3 +1,7 @@
+### `c74b2bf` · 2026-12-21 · feat(release): gen-notices script for third-party notices and license texts (19b)
+- `scripts/gen-notices.mjs`
+- `package.json`
+
 ### `6ac88f9` · 2026-12-21 · docs: FFmpeg runtime bundling in README, PLAN, FILE_INDEX, PHASES (19a)
 - `README.md`
 - `PLAN.md`
