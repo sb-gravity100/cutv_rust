@@ -1,10 +1,12 @@
 <div align="center">
 
-<img src="assets/icon-256.png" alt="CUTV logo" width="128" height="128">
+<img src="assets/icon-256.png" alt="CutV logo" width="128" height="128">
 
-<h1>CUTV</h1>
+<h1>CutV</h1>
 
-<p><strong>Trim videos in seconds: scrub, mark IN/OUT, cut.</strong></p>
+<p><strong>A video cutting tool tailored for every user.</strong></p>
+
+<p>Trim videos in seconds: scrub, mark IN/OUT, cut.</p>
 
 <p>A lightweight, keyboard-driven video cutter for Windows.<br>
 Frame-accurate scrubbing, near-lossless cuts, GIF export, and it updates itself.</p>
@@ -53,7 +55,7 @@ Frame-accurate scrubbing, near-lossless cuts, GIF export, and it updates itself.
 | ⏩ **Variable speed** | Speed up or slow down the preview *and* the export, optionally keeping the pitch. |
 | 🎛️ **Export overrides** | Optionally change the cut's frame rate, bitrate and resolution. By default they match the source. |
 | 🔄 **Auto-update** | Checks for new releases in the background. Updates are signature-verified and install in one click. |
-| 🖱️ **Explorer integration** | Optional *Cut with CUTV* right-click entry and a `cutv` terminal command. |
+| 🖱️ **Explorer integration** | Optional *Cut with CutV* right-click entry and a `cutv` terminal command. |
 
 ## Keyboard shortcuts
 
@@ -74,13 +76,13 @@ Cuts are saved next to the source as `<name>_cut_<timestamp>.<ext>`, and GIFs as
 Grab **`cutv-setup-x.y.z.exe`** from the [latest release](https://github.com/sb-gravity100/cutv_rust/releases/latest). It installs per-user (no admin prompt) and offers:
 
 - **Desktop shortcut**
-- **Explorer context menu**: right-click a `.mp4` / `.mov` / `.avi` / `.mkv` / `.webm` → *Cut with CUTV*
+- **Explorer context menu**: right-click a `.mp4` / `.mov` / `.avi` / `.mkv` / `.webm` → *Cut with CutV*
 - **Add to PATH**: run `cutv video.mp4` from any terminal
 
-After that, CUTV keeps itself current: when a new release is out, an **Update & restart** button appears in the status bar.
+After that, CutV keeps itself current: when a new release is out, an **Update & restart** button appears in the status bar.
 
 > [!IMPORTANT]
-> The installer ships the CUTV executable only. The **FFmpeg runtime** (vcpkg build, see below) must already be on the machine, with vcpkg's `bin` folder on `PATH`, or the app won't start.
+> The installer ships the CutV executable only. The **FFmpeg runtime** (vcpkg build, see below) must already be on the machine, with vcpkg's `bin` folder on `PATH`, or the app won't start.
 
 ## Usage
 
