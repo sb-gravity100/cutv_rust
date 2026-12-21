@@ -1,3 +1,7 @@
+### `4660b58` · 2026-12-21 · docs: note Open log folder (19e)
+- `PHASES.md`
+- `FILE_INDEX.md`
+
 ### `60e9c04` · 2026-12-21 · feat(prefs): Open log folder button in App behaviour (19e)
 - `src/app.rs`
 
