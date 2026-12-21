@@ -16,6 +16,97 @@ pub const RECENT_MAX: usize = 10;
 pub enum HwPref { #[default] Auto, On, Off }
 pub const DEFAULT_TEMPLATE: &str = "{stem}_{kind}_{ts}";
 
+// ── "Make CutV yours" setup checklist (19v) ──
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum PanelSide { #[default] Right, Left, Hidden }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum Density { #[default] Comfortable, Compact }
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum TimelineSize { Small, #[default] Medium, Large }
+
+/// Where a video opens when no `--insta` flag decides it (19u/19v).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub enum OpenIn { #[default] Editor, Insta }
+
+/// What the user ticked in the setup checklist. Every field has a serde
+/// default of "on / as before", so settings files from 0.4.x load unchanged.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct UiProfile {
+    pub speed: bool,
+    pub crop: bool,
+    pub gif: bool,
+    /// Export options section (normalize, fps / bitrate / resolution).
+    pub export_opts: bool,
+    /// Timeline zoom controls, minimap and zoom shortcuts.
+    pub zoom: bool,
+    /// Thumbnail strip on the timeline and the hover preview card.
+    pub thumbs: bool,
+    /// Frame-step buttons in the transport row (the , / . keys always work).
+    pub frame_step: bool,
+    /// Mute button, volume slider and their shortcuts.
+    pub volume: bool,
+    /// Export list (running / finished jobs) in the side panel.
+    pub export_list: bool,
+    /// "Insta-cut with CutV" in the Explorer right-click menu (19u).
+    pub insta_menu: bool,
+    pub panel: PanelSide,
+    pub density: Density,
+    pub timeline: TimelineSize,
+    pub open_in: OpenIn,
+}
+
+impl Default for UiProfile {
+    fn default() -> Self {
+        UiProfile {
+            speed: true, crop: true, gif: true, export_opts: true, zoom: true, thumbs: true,
+            frame_step: true, volume: true, export_list: true, insta_menu: false,
+            panel: PanelSide::Right, density: Density::Comfortable,
+            timeline: TimelineSize::Medium, open_in: OpenIn::Editor,
+        }
+    }
+}
+
+/// Step 1 of the checklist: only pre-ticks the tools in step 2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Usage { QuickTrims, Social, LongRecordings, Precise }
+
+impl Usage {
+    pub const ALL: [Usage; 4] = [Usage::QuickTrims, Usage::Social, Usage::LongRecordings, Usage::Precise];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Usage::QuickTrims => "Quick trims",
+            Usage::Social => "Social clips and GIFs",
+            Usage::LongRecordings => "Long recordings (streams, lectures, meetings)",
+            Usage::Precise => "Precise editing (everything)",
+        }
+    }
+
+    /// Ticks for this usage; layout picks are kept from `base`.
+    pub fn preset(self, base: UiProfile) -> UiProfile {
+        let all = UiProfile { panel: base.panel, density: base.density, timeline: base.timeline, open_in: base.open_in, ..UiProfile::default() };
+        match self {
+            Usage::Precise => all,
+            Usage::QuickTrims => UiProfile {
+                speed: false, crop: false, gif: true, export_opts: false, zoom: false, thumbs: true,
+                frame_step: false, volume: true, export_list: false, insta_menu: true, ..all
+            },
+            Usage::Social => UiProfile {
+                speed: true, crop: true, gif: true, export_opts: false, zoom: false, thumbs: true,
+                frame_step: true, volume: true, export_list: true, insta_menu: true, ..all
+            },
+            Usage::LongRecordings => UiProfile {
+                speed: true, crop: false, gif: false, export_opts: true, zoom: true, thumbs: true,
+                frame_step: true, volume: true, export_list: true, insta_menu: false, ..all
+            },
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -52,6 +143,14 @@ pub struct Settings {
     pub confirm_quit: bool,
     /// Recent files kept: 5 / 10 / 20.
     pub recent_max: usize,
+    // ── Setup checklist (19v) ──
+    pub ui: UiProfile,
+    /// The checklist was finished or skipped; it no longer opens by itself.
+    pub setup_done: bool,
+    /// Set by `load()` for a settings file from before 19v: the checklist is
+    /// skipped (everything stays on) and a one-time toast points at it.
+    #[serde(skip)]
+    pub upgrade_notice: bool,
 }
 
 impl Default for Settings {
@@ -83,6 +182,9 @@ impl Default for Settings {
             remember_playback: true,
             confirm_quit: true,
             recent_max: RECENT_MAX,
+            ui: UiProfile::default(),
+            setup_done: false,
+            upgrade_notice: false,
         }
     }
 }
@@ -125,6 +227,15 @@ pub fn load() -> Settings {
                 st.speed = if st.speed.is_finite() { st.speed.clamp(0.1, 10.0) } else { 1.0 };
                 st.volume = if st.volume.is_finite() { st.volume.clamp(0.0, 1.0) } else { 1.0 };
                 if st.name_template.trim().is_empty() { st.name_template = DEFAULT_TEMPLATE.into(); }
+                // A pre-19v file has no `setup_done`: keep its user's UI as it was.
+                let pre_setup = serde_json::from_str::<serde_json::Value>(&s)
+                    .ok().is_some_and(|v| v.get("setup_done").is_none());
+                if pre_setup {
+                    info!("settings: file predates the setup checklist; keeping every tool on");
+                    st.setup_done = true;
+                    st.upgrade_notice = true;
+                }
+                debug!("settings: ui profile {:?}, setup_done={}", st.ui, st.setup_done);
                 st
             }
             Err(e) => {
