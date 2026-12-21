@@ -1,3 +1,6 @@
+### `4ad4fd8` · 2026-12-21 · chore: move the mpv spike from src/bin to examples (19n)
+- `examples/mpv_spike.rs` (from `src/bin/mpv_spike.rs`)
+
 ### `4349b4e` · 2026-12-21 · docs(readme): full shortcuts, requirements, troubleshooting, privacy and license (19m)
 - `README.md`
 
