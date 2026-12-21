@@ -121,7 +121,7 @@ Mirrors nyaa-stream's flow, minus Tauri:
 - **Release:** `npm run bump -- patch|minor|major` commits and tags, then `npm run release -- --notes-file notes.md` builds the exe and Inno installer, signs it, and publishes `cutv-setup-X.Y.Z.exe`, `.sig` and `latest.json` as a GitHub release on `sb-gravity100/cutv_rust`. The repo must be **public** so the app can fetch releases without logging in. The script runs locally, with no CI: a GStreamer vcpkg build on Actions isn't worth it.
 - **Signing:** plain Ed25519 (node `crypto` signs, `ed25519-dalek` verifies). The private key is `~/.cutv/update-signing.pem` and must never be committed; back it up, because without it no future update can be shipped to installed copies. The public key is embedded in `src/updater.rs`.
 - **Update:** per-user install, so there's no UAC prompt. The app downloads and verifies in the background, the user clicks the status-bar button, the installer runs `/VERYSILENT`, and the app relaunches on the same video.
-- **Known gap:** the installer only ships the exe. The FFmpeg runtime (vcpkg, with its `bin` dir on `PATH`) still has to be set up separately (see Tech stack).
+- ~~Known gap: the installer only ships the exe.~~ Fixed in 19a (2026-12-21): `release.mjs` walks the exe's PE imports through vcpkg's `bin` dir (plus the app-local VC++ runtime from System32) into `target/installer/runtime`, and `cutv.iss` installs those DLLs next to the exe. Only building from source still needs vcpkg's `bin` on `PATH`.
 
 ## Migration to GPUI + ffmpeg-next playback (Phase 15, target v0.2.0, 2026-12-20)
 

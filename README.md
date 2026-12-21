@@ -84,8 +84,7 @@ Grab **`cutv-setup-x.y.z.exe`** from the [latest release](https://github.com/sb-
 
 After that, CutV keeps itself current: when a new release is out, an **Update & restart** button appears in the status bar.
 
-> [!IMPORTANT]
-> The installer ships the CutV executable only. The **FFmpeg runtime** (vcpkg build, see below) must already be on the machine, with vcpkg's `bin` folder on `PATH`, or the app won't start.
+The installer includes everything CutV needs (FFmpeg, the codecs and the Visual C++ runtime), so there's nothing else to set up.
 
 ## Usage
 
