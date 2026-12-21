@@ -309,6 +309,6 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 1. ~~Bundle the FFmpeg DLLs or keep requiring vcpkg?~~ Decided 2026-12-21: bundle (19a).
 2. ~~License for CutV?~~ Decided 2026-12-21: AGPL-3.0 (`LICENSE`, SPDX AGPL-3.0-or-later). Notices still to do (19b).
 3. ~~Brand spelling?~~ Decided 2026-12-21: "CutV" (19h done). Exe rename to `cutv.exe`: still open, optional.
-4. Buy a code-signing certificate, or document the SmartScreen bypass?
+4. ~~Code-signing certificate?~~ Decided 2026-12-21: no certificate; README documents the SmartScreen steps (19i done).
 5. yt-dlp URL support: in 1.0, later, or never?
 6. CI on GitHub Actions: worth the vcpkg setup now, or after 1.0?
