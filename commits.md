@@ -1,3 +1,7 @@
+### `c82a352` · 2026-12-21 · docs: proxy ownership and segment fallback fixes in PLAN and FILE_INDEX
+- `PLAN.md`
+- `FILE_INDEX.md`
+
 ### `d56a1bb` · 2026-12-21 · fix(player): fall back to the source when a proxy segment can't be opened
 - `src/player.rs`
 
