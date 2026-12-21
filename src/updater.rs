@@ -8,7 +8,7 @@
 //! key at `~/.cutv/update-signing.pem`. Set `CUTV_NO_UPDATE=1` to skip the check.
 
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -120,13 +120,22 @@ pub fn install_and_restart(update: &ReadyUpdate, video: &str) -> ! {
 
     let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("cutv_rust.exe"));
     info!("updater: installing v{} and relaunching {}", update.version, exe.display());
-    // `start /wait` blocks until the installer finishes; `&&` relaunches only on success.
-    let cmd = format!(
-        r#"/C start "" /wait "{}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS && start "" "{}" "{}""#,
-        update.installer.display(), exe.display(), Path::new(video).display(),
-    );
+    // The paths go in through environment variables, not the command text:
+    // cmd expands %VAR% once, so a `%` (or `&`) in a file name stays literal
+    // (19j; v0.4.x pasted the paths in and `%NAME%` in a video path expanded).
+    // `start /wait` blocks until the installer finishes. CutV is relaunched
+    // either way: the new version on success, the old one if the installer
+    // failed, with a line in update-failed.log.
+    let fail_log = crate::log_dir().join("update-failed.log");
+    let cmd = r#"/C start "" /wait "%CUTV_UPD_INSTALLER%" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS & (if errorlevel 1 echo %DATE% %TIME% installer for v%CUTV_UPD_VERSION% failed >> "%CUTV_UPD_LOG%") & start "" "%CUTV_UPD_EXE%" "%CUTV_UPD_VIDEO%""#;
+    debug!("updater: installer {} log {}", update.installer.display(), fail_log.display());
     if let Err(e) = std::process::Command::new("cmd")
         .raw_arg(cmd)
+        .env("CUTV_UPD_INSTALLER", &update.installer)
+        .env("CUTV_UPD_VERSION", &update.version)
+        .env("CUTV_UPD_EXE", &exe)
+        .env("CUTV_UPD_VIDEO", video)
+        .env("CUTV_UPD_LOG", &fail_log)
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
     {
