@@ -240,6 +240,9 @@ pub struct CutvApp {
     show_scrub:  bool,
     /// Pointer moved since the last exact seek was issued.
     scrub_dirty: bool,
+    /// Time of the last exact seek sent during a playhead drag, so a plain
+    /// click (press + release, no move) seeks once, not twice.
+    drag_seek_t: Option<f64>,
     last_scrub_move: Instant,
     /// Hover preview image from the filmstrip: (slot, image).
     hover_img:   Option<(usize, Arc<RenderImage>)>,
@@ -395,6 +398,7 @@ impl CutvApp {
             scrub_img: None,
             show_scrub: false,
             scrub_dirty: false,
+            drag_seek_t: None,
             last_scrub_move: Instant::now(),
             hover_img: None,
             hover_img_t: 0.0,
@@ -648,6 +652,7 @@ impl CutvApp {
             self.scrub_dirty = false;
             let t = self.cur_t;
             self.player.seek(t);
+            self.drag_seek_t = Some(t);
         }
         self.filmstrip.set_focus(self.hover_t.unwrap_or(self.cur_t));
         if let (Some(ht), None) = (self.hover_t, self.drag)
@@ -1503,6 +1508,7 @@ impl CutvApp {
         debug!("timeline press at x={:.0} -> {hit:?}", p.x - self.tl_bounds.get().x);
         self.drag = Some(hit);
         self.hover_t = None;
+        self.drag_seek_t = None;
         self.apply_timeline_drag(p, true);
     }
 
@@ -1552,6 +1558,7 @@ impl CutvApp {
                     self.last_scrub_move = Instant::now();
                 } else if force_seek || !self.player.is_seeking() {
                     self.player.seek(t);
+                    self.drag_seek_t = Some(t);
                 } else {
                     trace!("scrub seek skipped: previous seek still in flight");
                 }
@@ -1713,9 +1720,15 @@ impl CutvApp {
         if let Some(d) = self.drag.take() {
             debug!("drag end: {d:?}");
             if d == Drag::Pos {
-                // Land exactly on the intended frame once the scrub ends.
+                // Land exactly on the intended frame once the scrub ends,
+                // unless that exact seek already went out (a plain click).
                 self.scrub_dirty = false;
-                self.seek(self.cur_t);
+                if self.drag_seek_t.is_some_and(|t| (t - self.cur_t).abs() < 1e-6) {
+                    debug!("drag end: already seeked to {:.3}, no second seek", self.cur_t);
+                } else {
+                    self.seek(self.cur_t);
+                }
+                self.drag_seek_t = None;
             }
             cx.notify();
         }
