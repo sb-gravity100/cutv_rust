@@ -306,7 +306,7 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 
 ### Open questions for SB
 
-1. Bundle the FFmpeg DLLs in the installer (recommended) or keep requiring vcpkg?
+1. ~~Bundle the FFmpeg DLLs or keep requiring vcpkg?~~ Decided 2026-12-21: bundle (19a).
 2. License for CutV (AGPL-3.0-or-later fits gifski + GPL FFmpeg), or swap gifski/drop the GPL codecs to allow a permissive license?
 3. Brand spelling: "CutV" or "CUTV"? Rename the exe to `cutv.exe`?
 4. Buy a code-signing certificate, or document the SmartScreen bypass?
