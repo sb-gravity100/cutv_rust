@@ -1,3 +1,12 @@
+### `1e64c2e` · 2026-12-21 · docs: record AGPL-3.0 license decision (19b)
+- `PLAN.md`
+- `PHASES.md`
+- `FILE_INDEX.md`
+
+### `b9de9af` · 2026-12-21 · chore: license CutV under AGPL-3.0-or-later (19b)
+- `LICENSE`
+- `Cargo.toml`
+
 ### `bee1eff` · 2026-12-21 · docs: record FFmpeg DLL bundling decision (19a)
 - `PLAN.md`
 - `PHASES.md`
