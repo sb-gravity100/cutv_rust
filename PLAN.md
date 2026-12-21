@@ -315,6 +315,17 @@ Draft design (open points are asked one at a time):
 - **Way out:** an "Open in full editor" button carries the file and IN/OUT over to the normal window.
 - Reuses `Player`, the filmstrip, `export::cut_video` and `gif::spawn_gif_export`; only the view is new (`src/insta.rs`), plus the `--insta` arg in `main.rs` and the toggle in Preferences.
 
+### In-app setup checklist (19v, SB chose 2026-12-21)
+
+SB: "a checklist on what the user wants and the structure and layout they want", filled in **by the user, in the app**. CutV then shows only what they ticked, laid out how they picked. Draft (open points asked one at a time):
+
+- **When:** a "Make CutV yours" modal on first launch (no `settings.json` yet), and again from Preferences, "Customize layout". Users upgrading from 0.4.x keep everything on, with a one-time toast pointing at the new Preferences entry.
+- **Step 1, what do you mostly do?** (optional, only pre-ticks step 2): Quick trims · Social clips and GIFs · Long recordings (streams, lectures, meetings) · Precise editing (everything).
+- **Step 2, tools (checklist):** Trim (always on) · Speed · Crop with aspect presets · GIF export · Export options (fps / bitrate / resolution / normalize) · Timeline zoom + minimap · Thumbnail strip and hover preview · Frame-step buttons · Volume / mute · Export list · Insta-cut in the right-click menu (19u).
+- **Step 3, layout:** side panel right / left / hidden (actions move under the timeline when hidden) · density comfortable / compact · timeline height small / medium / large · open videos in the full editor or in Insta-cut.
+- **Behaviour:** an unticked tool is hidden and its shortcut is off (shortcut help lists only visible tools). Every choice is changeable later; nothing is deleted. Stored as `ui: UiProfile` in `settings.json` (serde defaults = everything on, so old files load unchanged), plus `setup_done`.
+- **Code:** `src/setup.rs` for the modal, `UiProfile` in `settings.rs`, and `app.rs`'s `render_*` functions gated on the profile (no layout rewrite; panel side is a flex-order switch).
+
 ### Open questions for SB
 
 1. ~~Bundle the FFmpeg DLLs or keep requiring vcpkg?~~ Decided 2026-12-21: bundle (19a).

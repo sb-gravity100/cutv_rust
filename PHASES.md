@@ -301,6 +301,8 @@ P2 (after 1.0.0 or if time allows):
 UI for every kind of user (SB, 2026-12-21; in 1.0 scope):
 - [ ] 19u Insta-cut: Explorer "Insta-cut with CutV" entry toggled in Preferences, compact window (preview, IN/OUT, Save MP4 / Save GIF), "Open in full editor". Design in PLAN.md "UI for every kind of user"; details pending SB.
 
+- [ ] 19v In-app setup checklist ("Make CutV yours"): first launch + Preferences; what-you-do presets, tools checklist, layout picks; hidden tools also lose their shortcuts. Design in PLAN.md "In-app setup checklist"; details pending SB.
+
 Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 1.0.0`, `npm run release`.
 
 ## Deferred (not scheduled)
