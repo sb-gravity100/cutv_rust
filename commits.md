@@ -1,3 +1,6 @@
+### `aa87c90` · 2026-12-21 · feat(build): exe version metadata (ProductName, FileDescription, copyright) (19g)
+- `build.rs`
+
 ### `694a5e5` · 2026-12-21 · docs: third-party notices in PHASES and FILE_INDEX (19b)
 - `PHASES.md`
 - `FILE_INDEX.md`
