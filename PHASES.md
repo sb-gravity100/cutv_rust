@@ -274,7 +274,7 @@ No rehaul; see PLAN.md "1.0.0 launch readiness" for the why of each item. Fixes 
 
 P0 (blocks 1.0.0):
 - [x] 19a (done; needs a real release dry run on SB's PC to check the DLL list and installer size) Bundle the FFmpeg runtime DLLs (dependency walk in `release.mjs`, installed next to the exe by `cutv.iss`); drop the vcpkg-on-PATH requirement. (SB chose to bundle, 2026-12-21.)
-- [ ] 19b `LICENSE` + `THIRD_PARTY_NOTICES.md` (gifski AGPL-3.0, FFmpeg GPL build, x264/x265 and the rest), installed with the app and linked from an About entry. (SB chose AGPL-3.0, 2026-12-21; `LICENSE` added as AGPL-3.0-or-later, notices still to do.)
+- [x] 19b (done: `scripts/gen-notices.mjs` / `npm run notices`, release preflight regenerates and checks, installer ships both, Preferences "Licenses" button) `LICENSE` + `THIRD_PARTY_NOTICES.md` (gifski AGPL-3.0, FFmpeg GPL build, x264/x265 and the rest), installed with the app and linked from an About entry. (SB chose AGPL-3.0, 2026-12-21; `LICENSE` added as AGPL-3.0-or-later, notices still to do.)
 - [x] 19c (done, not yet run on a non-NVIDIA PC) Real NVENC probe (open a tiny encoder once, cached) and a CPU retry in `export.rs` when the NVENC open fails; log both attempts.
 - [x] 19d (done; worker-thread panics are logged, no toast yet) Panic hook (log message, thread, location, backtrace; native message box with the log path); startup errors shown in a dialog; survivable worker panics become a toast.
 - [x] 19e (done; Preferences has "Open log folder", "Copy diagnostics" dropped as the log header covers it) Logs to `%LOCALAPPDATA%\cutv\logs\`, one per session, keep 10, size cap; session header with version/OS/GPU/FFmpeg info; Preferences "Open log folder" + "Copy diagnostics".
