@@ -1,3 +1,6 @@
+### `745e90c` · 2026-12-21 · feat(installer): remove the Insta-cut right-click entry on uninstall (19u)
+- `installer/cutv.iss`
+
 ### `35199f1` · 2026-12-21 · feat(shell): per-user Insta-cut right-click entry via reg.exe (19u)
 - `src/shell.rs`
 - `src/main.rs`
