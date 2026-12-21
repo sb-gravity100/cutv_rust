@@ -248,6 +248,8 @@ pub struct CutvApp {
     mm_grab:     f64,
     /// Replaced filmstrip images, freed from the atlas on the next tick.
     stale_imgs:  Vec<Arc<RenderImage>>,
+    /// Zoomed-timeline tiles from the filmstrip, by slot (18l).
+    tile_imgs:   std::collections::HashMap<usize, Arc<RenderImage>>,
 
     drag: Option<Drag>,
     last_mouse: Pt,
@@ -390,6 +392,7 @@ impl CutvApp {
             hover_img_t: 0.0,
             mm_grab: 0.0,
             stale_imgs: Vec::new(),
+            tile_imgs: std::collections::HashMap::new(),
             drag: None,
             last_mouse: Pt { x: 0.0, y: 0.0 },
             crop_mode: false,
@@ -581,6 +584,16 @@ impl CutvApp {
                 self.player.pause();
                 self.play_range = false;
             }
+            changed = true;
+        }
+        // 18k: reaching the end of the source pauses and rewinds to the start.
+        if !self.player.paused && !self.loop_range && !self.player.is_seeking()
+            && self.duration > 0.0 && self.cur_t >= self.duration - 1.5 / self.fps.max(1.0)
+        {
+            debug!("end of source at {:.3}: pausing, playhead back to 0", self.cur_t);
+            self.player.pause();
+            self.play_range = false;
+            self.seek(0.0);
             changed = true;
         }
         if self.player.paused && self.play_range && !self.player.is_seeking() {
@@ -1956,14 +1969,49 @@ impl CutvApp {
         v
     }
 
+    /// 18l: when zoomed, lay tiles edge to edge across the visible range,
+    /// each showing the nearest filmstrip frame, else the nearest strip thumb.
+    fn zoom_tiles(&mut self, start: f64, vd: f64, thumb_w: f32) -> Vec<(f64, Arc<RenderImage>)> {
+        let w = self.tl_bounds.get().w;
+        if w <= 0.0 || vd <= 0.0 { return self.thumbs.clone(); }
+        let n = (w / thumb_w).ceil() as usize + 1;
+        let step = vd * (thumb_w / w) as f64;
+        let mut used = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(n);
+        for k in 0..n {
+            let t = start + (k as f64 + 0.5) * step;
+            let thumb = self.thumbs.iter()
+                .min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).cloned();
+            let fs = self.filmstrip.nearest(t);
+            let use_fs = match (&fs, &thumb) {
+                (Some((_, f)), Some((tt, _))) => (f.t - t).abs() < (tt - t).abs(),
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if use_fs && let Some((slot, f)) = fs {
+                used.insert(slot);
+                let img = match self.tile_imgs.get(&slot) {
+                    Some(i) => Some(i.clone()),
+                    None => bgra_image(f.bgra.clone(), f.w, f.h).inspect(|i| { self.tile_imgs.insert(slot, i.clone()); }),
+                };
+                if let Some(img) = img { out.push((t, img)); continue; }
+            }
+            if let Some((_, img)) = thumb { out.push((t, img)); }
+        }
+        let stale: Vec<usize> = self.tile_imgs.keys().filter(|s| !used.contains(s)).copied().collect();
+        for s in stale { if let Some(i) = self.tile_imgs.remove(&s) { self.stale_imgs.push(i); } }
+        trace!("zoom tiles: {n} tiles, {} cached images", self.tile_imgs.len());
+        out
+    }
+
     fn render_timeline(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_cell = self.tl_bounds.clone();
-        let thumbs = self.thumbs.clone();
         let (start, vd, in_t, out_t, pos) = (self.tl_start, self.view_dur(), self.in_t, self.out_t, self.cur_t);
         let hover = if self.drag.is_none() { self.hover_t } else { None };
         let zoomed = self.tl_zoom > 1.0;
         // Strip tiles keep the source aspect ratio (17h).
         let thumb_w = THUMB_H * self.src_w as f32 / self.src_h.max(1) as f32;
+        let thumbs = if zoomed { self.zoom_tiles(start, vd, thumb_w) } else { self.thumbs.clone() };
 
         let paint = canvas(
             move |b: Bounds<Pixels>, _, _| { bounds_cell.set(Rf::from_bounds(b)); },

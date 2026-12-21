@@ -265,8 +265,8 @@ SB's report after first hands-on run of v0.3.0 (Phase 15 + 16 merged):
 - [x] 18h Layout: left column top to bottom is controls row, video, timecode row (with the 18b zoom controls), minimap, timeline. The bottom status bar is removed: status messages show in the fps/decode overlay bar on the video and fade after ~4 s (errors ~8 s, error colour); the update button and export progress stay reachable (controls row / overlay).
 - [x] 18i (hardware decode wired by 18d) Preferences modal: gear button after Open (+ recent). Tabs: Playback & proxy (proxy on/off, proxy resolution 540/720/1080p in the cache name, clear proxy cache with freed size, filmstrip memory cap 64/128/256/512 MB, hardware decode Auto/On/Off), Output defaults (output folder + name template moved from the side panel, open folder after export), App behaviour (update check on/off, remember speed/volume between files, confirm quit while exporting, recent count 5/10/20 + clear). Persisted in settings.rs; proxy/player wiring through small `ProxyOpts` / `HwPref` parameters with localized edits (18c/18d run on another branch).
 - [x] 18j Timecode row: the centre group (current time + zoom controls) stays put when zooming; the "zoom ×N" readout appearing on the right used to shift it. Side groups now split spare width equally and the readout has a fixed slot.
-- [ ] 18k When playback reaches the end of the source, pause and put the playhead back at the start (next Play starts from 0).
-- [ ] 18l Zooming the timeline fills it with more thumbnails: tiles are laid edge to edge across the visible range, each showing the nearest filmstrip frame (18a cache, ~0.27 s spacing), falling back to the 24 strip thumbnails where the filmstrip has nothing yet.
+- [x] 18k When playback reaches the end of the source, pause and put the playhead back at the start (next Play starts from 0).
+- [x] 18l Zooming the timeline fills it with more thumbnails: tiles are laid edge to edge across the visible range, each showing the nearest filmstrip frame (18a cache, ~0.27 s spacing), falling back to the 24 strip thumbnails where the filmstrip has nothing yet.
 
 ## Deferred (not scheduled)
 
