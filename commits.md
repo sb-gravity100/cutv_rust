@@ -1,3 +1,7 @@
+### `9d63874` · 2026-12-21 · feat(logging): per-session logs in LOCALAPPDATA with cap and rotation, panic hook and startup error dialog (19d, 19e)
+- `src/main.rs`
+- `src/settings.rs`
+
 ### `1c05afb` · 2026-12-21 · docs: tick 19c NVENC fallback
 - `PHASES.md`
 
