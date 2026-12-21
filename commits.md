@@ -1,3 +1,7 @@
+### `22c603d` · 2026-12-21 · docs: plan the in-app setup checklist (19v)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `b796e49` · 2026-12-21 · docs: plan the Insta-cut mode (19u)
 - `PLAN.md`
 - `PHASES.md`
