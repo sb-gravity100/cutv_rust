@@ -299,9 +299,9 @@ P2 (after 1.0.0 or if time allows):
 - [ ] 19t Audit non-lock `.unwrap()`s.
 
 UI for every kind of user (SB, 2026-12-21; in 1.0 scope):
-- [ ] 19u Insta-cut: Explorer "Insta-cut with CutV" entry toggled in Preferences, compact window (preview, IN/OUT, Save MP4 / Save GIF), "Open in full editor". Design in PLAN.md "UI for every kind of user"; details pending SB.
+- [x] 19u (coded, not yet compiled) Insta-cut: `--insta` flag, compact 760x540 window (no side panel, zoom or crop; 1x speed; Save MP4 = normalized H.264/AAC, Save GIF = saved GIF options), "Open in full editor" (restores editor speed/export options, maximizes). Explorer entry "Insta-cut with CutV" written by `src/shell.rs` (reg.exe, HKCU) when ticked in the setup checklist; uninstall removes it.
 
-- [ ] 19v In-app setup checklist ("Make CutV yours"): first launch + Preferences; what-you-do presets, tools checklist, layout picks; hidden tools also lose their shortcuts. Design in PLAN.md "In-app setup checklist"; details pending SB.
+- [x] 19v (coded, not yet compiled; SB approved the draft 2026-12-21) In-app setup checklist ("Make CutV yours"): first launch + Preferences > App > Customize layout; step 1 usage presets, step 2 tools, step 3 layout (panel right/left/hidden, density, timeline height, open in editor/Insta-cut). Hidden tools lose their shortcuts and help rows; the `,`/`.` frame-step keys always work. 0.4.x settings keep everything on plus a one-time toast.
 
 Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 1.0.0`, `npm run release`.
 

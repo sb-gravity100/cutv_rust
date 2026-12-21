@@ -128,6 +128,7 @@ There is no Python version in this repo anymore (the original `cutv.py` prototyp
 - `export.rs` — `cut_video()` and `ExportOpts`: in-process trim + encode of the final cut (keeps the source codec family at visually-lossless settings, NVENC when available, optional normalize to H.264/AAC mp4, speed, crop, fps/bitrate/resolution overrides).
 - `gif.rs` — GIF export: frames decoded/filtered in-process, quantized and encoded with `gifski`; `GifOpts` (width/fps/quality/fast/loop).
 - `crop.rs` — crop rectangle geometry (source-pixel coordinates) and its GPUI paint/cursor helpers.
+- `shell.rs` — per-user Explorer "Insta-cut with CutV" entry (reg.exe, HKCU), toggled from the setup checklist.
 - `settings.rs` — persistent user settings (`%APPDATA%\cutv\settings.json`: export/GIF options, recent files, panel state).
 - `updater.rs` — in-app auto-updater (GitHub release `latest.json`, Ed25519-verified installer).
 - `util.rs` — `fmt_tc`/`fmt_speed` formatting helpers and the `Waker` callback type background modules use to request a UI repaint.

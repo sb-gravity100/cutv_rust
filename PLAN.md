@@ -308,7 +308,7 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 
 SB: the tagline means custom UIs for every sort of user, and that is in 1.0 scope. First user type, in SB's words: "add insta-cut to right click context menu. not a full-on complex window but for people who want to instantly cut something and export it quickly without hassle either gif or mp4". Turned on in Preferences.
 
-Draft design (open points are asked one at a time):
+Built 2026-12-21 (19u, not yet compiled), as drafted below except: Insta-cut reuses `CutvApp` with an `insta` flag (no separate `src/insta.rs`), and the right-click entry is ticked in the setup checklist (19v), which Preferences reopens.
 - **Entry:** a second Explorer verb, "Insta-cut with CutV", per extension under `HKCU\Software\Classes\SystemFileAssociations\.<ext>\shell\InstaCutCutV`, running `cutv_rust.exe --insta "%1"`. The Preferences toggle writes or removes the keys itself (per-user, no admin). The installer's uninstall deletes them (`dontcreatekey uninsdeletekey`).
 - **Window:** compact (about 720x480), no side panel, no proxy settings: video preview, play/pause, a simple timeline with IN/OUT handles (same shortcuts: Space, I, O, arrows, comma/period), and two big buttons, **Save MP4** and **Save GIF**, with the size estimate under each.
 - **Defaults:** MP4 uses the normalize path (H.264/AAC), GIF uses the saved GIF options; output goes next to the source (or the Preferences output folder) with the usual name template. No crop, speed or overrides here.
@@ -317,14 +317,14 @@ Draft design (open points are asked one at a time):
 
 ### In-app setup checklist (19v, SB chose 2026-12-21)
 
-SB: "a checklist on what the user wants and the structure and layout they want", filled in **by the user, in the app**. CutV then shows only what they ticked, laid out how they picked. Draft (open points asked one at a time):
+SB: "a checklist on what the user wants and the structure and layout they want", filled in **by the user, in the app**. CutV then shows only what they ticked, laid out how they picked. SB approved this draft as is on 2026-12-21; built the same day (19v, not yet compiled). One deviation: the `,` / `.` frame-step keys stay on even when the buttons are hidden.
 
 - **When:** a "Make CutV yours" modal on first launch (no `settings.json` yet), and again from Preferences, "Customize layout". Users upgrading from 0.4.x keep everything on, with a one-time toast pointing at the new Preferences entry.
 - **Step 1, what do you mostly do?** (optional, only pre-ticks step 2): Quick trims · Social clips and GIFs · Long recordings (streams, lectures, meetings) · Precise editing (everything).
 - **Step 2, tools (checklist):** Trim (always on) · Speed · Crop with aspect presets · GIF export · Export options (fps / bitrate / resolution / normalize) · Timeline zoom + minimap · Thumbnail strip and hover preview · Frame-step buttons · Volume / mute · Export list · Insta-cut in the right-click menu (19u).
 - **Step 3, layout:** side panel right / left / hidden (actions move under the timeline when hidden) · density comfortable / compact · timeline height small / medium / large · open videos in the full editor or in Insta-cut.
 - **Behaviour:** an unticked tool is hidden and its shortcut is off (shortcut help lists only visible tools). Every choice is changeable later; nothing is deleted. Stored as `ui: UiProfile` in `settings.json` (serde defaults = everything on, so old files load unchanged), plus `setup_done`.
-- **Code:** `src/setup.rs` for the modal, `UiProfile` in `settings.rs`, and `app.rs`'s `render_*` functions gated on the profile (no layout rewrite; panel side is a flex-order switch).
+- **Code:** `UiProfile`/`Usage` presets in `settings.rs`; the modal is `CutvApp::render_setup` in `app.rs` (no separate `setup.rs`), and the `render_*` functions are gated on the profile (no layout rewrite; panel side is a child-order switch).
 
 ### Open questions for SB
 

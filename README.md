@@ -55,6 +55,8 @@ Frame-accurate scrubbing, near-lossless cuts, GIF export, and it updates itself.
 | ⏩ **Variable speed** | Speed up or slow down the preview *and* the export, optionally keeping the pitch. |
 | 🎛️ **Export overrides** | Optionally change the cut's frame rate, bitrate and resolution. By default they match the source. |
 | 🔄 **Auto-update** | Checks for new releases in the background. Updates are signature-verified and install in one click. |
+| 🧩 **Make it yours** | A short checklist on first launch picks the tools and layout you want: side panel left, right or hidden, compact or roomy, and only the buttons you use. Change it any time in Preferences. |
+| ⚡ **Insta-cut** | Right-click a video → *Insta-cut with CutV* for a small window: set IN/OUT, then **Save MP4** or **Save GIF**. One click opens the full editor if you need more. |
 | 🖱️ **Explorer integration** | Optional *Cut with CutV* right-click entry and a `cutv` terminal command. |
 
 ## Keyboard shortcuts
