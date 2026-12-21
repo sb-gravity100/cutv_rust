@@ -1,3 +1,6 @@
+### `d56a1bb` · 2026-12-21 · fix(player): fall back to the source when a proxy segment can't be opened
+- `src/player.rs`
+
 ### `60bea3d` · 2026-12-21 · fix(proxy): per-process in-use markers so one CutV window's cleanup can't delete another's proxy
 - `src/proxy.rs`
 - `src/app.rs`
