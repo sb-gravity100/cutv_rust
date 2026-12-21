@@ -69,6 +69,9 @@ function preflight(args) {
   const tag = `v${version}`;
 
   if (run("git", ["status", "--porcelain"]).out) fail("working tree is not clean");
+  // Third-party notices must match Cargo.lock (19b).
+  run("node", ["scripts/gen-notices.mjs"]);
+  if (run("git", ["status", "--porcelain"]).out) fail("THIRD_PARTY_NOTICES.md / THIRD_PARTY_LICENSES.txt were out of date: review and commit the regenerated files");
   const headTags = run("git", ["tag", "--points-at", "HEAD"]).out.split(/\s+/);
   if (!headTags.includes(tag)) {
     const msg = `HEAD is not tagged ${tag} (run npm run bump)`;

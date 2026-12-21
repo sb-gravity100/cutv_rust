@@ -41,6 +41,8 @@ Source: "cutv.cmd"; DestDir: "{app}"; Flags: ignoreversion
 ; the DLL search order), so a vcpkg bin dir on PATH can't shadow them.
 Source: "..\target\installer\runtime\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 ; Per-extension verbs: the PerceivedType-level SystemFileAssociationsideo key
 ; doesn't show in the main right-click menu on Windows 10 (see PHASES.md).
