@@ -1,3 +1,7 @@
+### `07425d3` · 2026-12-21 · docs: record no-CI decision (19q)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `26f38f6` · 2026-12-21 · docs: drop yt-dlp URL support for good (19s)
 - `PLAN.md`
 - `PHASES.md`
