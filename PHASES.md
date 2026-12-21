@@ -303,6 +303,8 @@ UI for every kind of user (SB, 2026-12-21; in 1.0 scope):
 
 - [x] 19v (coded, not yet compiled; SB approved the draft 2026-12-21) In-app setup checklist ("Make CutV yours"): first launch + Preferences > App > Customize layout; step 1 usage presets, step 2 tools, step 3 layout (panel right/left/hidden, density, timeline height, open in editor/Insta-cut). Hidden tools lose their shortcuts and help rows; the `,`/`.` frame-step keys always work. 0.4.x settings keep everything on plus a one-time toast.
 
+- [x] 19w (SB report 2026-12-21) A click on the timeline seeked twice (press and release); now the release only seeks if the playhead moved since the last exact seek.
+
 Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 1.0.0`, `npm run release`.
 
 ## Deferred (not scheduled)
