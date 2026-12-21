@@ -1,3 +1,9 @@
+### `6ac88f9` · 2026-12-21 · docs: FFmpeg runtime bundling in README, PLAN, FILE_INDEX, PHASES (19a)
+- `README.md`
+- `PLAN.md`
+- `FILE_INDEX.md`
+- `PHASES.md`
+
 ### `673e375` · 2026-12-21 · feat(installer): install the bundled runtime DLLs and LICENSE.txt (19a)
 - `installer/cutv.iss`
 
