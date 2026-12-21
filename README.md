@@ -116,7 +116,7 @@ cargo run --release -- path/to/video.mp4
 > [!NOTE]
 > Always use `--release`. In a debug build the per-frame decode, BGRA conversion and image upload run many times slower, so playback stutters badly.
 
-Logging defaults to `debug` and also goes to `cutv.log` next to the exe. Use `RUST_LOG=info` for quieter output or `RUST_LOG=trace` for per-frame timings. Set `CUTV_NO_UPDATE=1` to skip the update check.
+Logging defaults to `debug` and also goes to a per-session file in `%LOCALAPPDATA%\cutv\logs\` (newest 10 kept, 20 MB cap each). Crashes and startup errors are logged there and shown in a message box. Use `RUST_LOG=info` for quieter output or `RUST_LOG=trace` for per-frame timings. Set `CUTV_NO_UPDATE=1` to skip the update check.
 
 ## Releasing
 
