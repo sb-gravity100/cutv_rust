@@ -79,6 +79,9 @@ Grab **`cutv-setup-x.y.z.exe`** from the [latest release](https://github.com/sb-
 - **Explorer context menu**: right-click a `.mp4` / `.mov` / `.avi` / `.mkv` / `.webm` → *Cut with CutV*
 - **Add to PATH**: run `cutv video.mp4` from any terminal
 
+> [!NOTE]
+> The installer isn't code-signed yet, so Windows SmartScreen may show **"Windows protected your PC"** the first time you run it. Click **More info**, then **Run anyway**. Only do this for an installer you downloaded from this repo's [Releases](https://github.com/sb-gravity100/cutv_rust/releases) page.
+
 After that, CutV keeps itself current: when a new release is out, an **Update & restart** button appears in the status bar.
 
 > [!IMPORTANT]
