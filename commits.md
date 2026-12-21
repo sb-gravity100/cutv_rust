@@ -1,3 +1,7 @@
+### `694a5e5` · 2026-12-21 · docs: third-party notices in PHASES and FILE_INDEX (19b)
+- `PHASES.md`
+- `FILE_INDEX.md`
+
 ### `45d3562` · 2026-12-21 · feat(prefs): version, license line and Licenses button in App behaviour (19b)
 - `src/app.rs`
 
