@@ -1,3 +1,6 @@
+### `0a70c2b` · 2026-12-21 · docs: FILE_INDEX entries for export_check and the moved mpv spike (19n)
+- `FILE_INDEX.md`
+
 ### `4ad4fd8` · 2026-12-21 · chore: move the mpv spike from src/bin to examples (19n)
 - `examples/mpv_spike.rs` (from `src/bin/mpv_spike.rs`)
 
