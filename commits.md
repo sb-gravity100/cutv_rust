@@ -1,3 +1,9 @@
+### `3c8a545` · 2026-12-21 · docs: per-session logs and panic hook in README, CLAUDE, FILE_INDEX, PHASES (19d, 19e)
+- `README.md`
+- `CLAUDE.md`
+- `FILE_INDEX.md`
+- `PHASES.md`
+
 ### `9d63874` · 2026-12-21 · feat(logging): per-session logs in LOCALAPPDATA with cap and rotation, panic hook and startup error dialog (19d, 19e)
 - `src/main.rs`
 - `src/settings.rs`
