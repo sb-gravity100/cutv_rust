@@ -293,7 +293,7 @@ P1 (should land in 1.0.0):
 
 P2 (after 1.0.0 or if time allows):
 - [ ] 19p Unit tests for pure logic; `cargo test` in the release preflight.
-- [ ] 19q GitHub Actions check/clippy/test with vcpkg caching. (Pending SB.)
+- [x] 19q CI: SB decided never (2026-12-21); checks stay local.
 - [ ] 19r Empty-state window when launched with no file.
 - [x] 19s yt-dlp URL support: SB decided never (2026-12-21); removed from the deferred list.
 - [ ] 19t Audit non-lock `.unwrap()`s.

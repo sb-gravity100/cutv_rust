@@ -290,7 +290,7 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 ### P2: after 1.0.0 or if time allows
 
 - **Unit tests for pure logic:** `util::fmt_tc`/`fmt_speed`, `probe::atempo_chain`, `crop.rs` geometry and hit-testing, `settings` load of missing/corrupt/partial JSON, `GifOpts::estimate_bytes`, output name templating, `updater::is_newer`. `cargo test` then runs in the release preflight.
-- **CI:** GitHub Actions `windows-latest` running `cargo check`, `clippy`, `cargo test`, with vcpkg binary caching (the first FFmpeg build takes ~30 min). Releases stay local.
+- ~~CI~~: SB decided 2026-12-21 never to add GitHub Actions; all checks stay local.
 - **First-run experience:** launching from the Start menu with no file opens a picker and exits on cancel; an empty-state window ("Drop a video here / Open") would be friendlier.
 - ~~yt-dlp URL support~~: SB decided 2026-12-21 never to add it.
 - Audit the non-lock `.unwrap()`s (player 23, proxy 13, filmstrip 9) for inputs that can actually fail.
@@ -311,4 +311,4 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 3. ~~Brand spelling?~~ Decided 2026-12-21: "CutV" (19h done). Exe rename to `cutv.exe`: still open, optional.
 4. ~~Code-signing certificate?~~ Decided 2026-12-21: no certificate; README documents the SmartScreen steps (19i done).
 5. ~~yt-dlp URL support?~~ Decided 2026-12-21: never.
-6. CI on GitHub Actions: worth the vcpkg setup now, or after 1.0?
+6. ~~CI on GitHub Actions?~~ Decided 2026-12-21: never. Checks run locally (`cargo clippy`, `cargo test`, the `examples/` smoke tools) before each release.
