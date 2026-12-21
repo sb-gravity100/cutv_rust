@@ -89,16 +89,37 @@ pub fn stream_rates(path: &str) -> StreamRates {
 }
 
 /// Whether an NVENC h264 encoder is registered in the linked FFmpeg build.
-/// Cached — the registry lookup is cheap but this also runs `ff::init()`,
-/// which only needs to happen once. This is about `export.rs`'s and
+/// Cached: the first call opens a throwaway 256x256 `h264_nvenc` encoder
+/// (a few hundred ms at most, always on a background export thread). This is about `export.rs`'s and
 /// `proxy.rs`'s NVENC encoder selection (playback decode is software
 /// `ffmpeg-next` in `player.rs`).
 pub fn nvenc_available() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     *CACHE.get_or_init(|| {
         let _ = ff::init();
-        let available = ff::encoder::find_by_name("h264_nvenc").is_some();
-        debug!("nvenc_available={available}");
+        // Registered is not usable: the vcpkg build with `nvcodec` always
+        // registers h264_nvenc, even on AMD/Intel/no-driver PCs. Open a tiny
+        // encoder once to find out for real (19c).
+        let Some(codec) = ff::encoder::find_by_name("h264_nvenc") else {
+            debug!("nvenc_available=false (h264_nvenc not registered)");
+            return false;
+        };
+        let t0 = std::time::Instant::now();
+        let opened = ff::codec::context::Context::new_with_codec(codec)
+            .encoder()
+            .video()
+            .and_then(|mut enc| {
+                enc.set_width(256);
+                enc.set_height(256);
+                enc.set_format(ff::format::Pixel::YUV420P);
+                enc.set_time_base(ff::Rational::new(1, 30));
+                enc.open_as(codec)
+            });
+        let available = match opened {
+            Ok(_) => true,
+            Err(e) => { warn!("nvenc probe: h264_nvenc registered but failed to open ({e}); using CPU encoders"); false }
+        };
+        debug!("nvenc_available={available} (probe took {:?})", t0.elapsed());
         available
     })
 }

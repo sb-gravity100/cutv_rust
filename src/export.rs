@@ -648,8 +648,6 @@ pub fn cut_video(
     ff::init()?;
 
     let mut ictx = format::input(&src_path)?;
-    let mut octx = format::output(&out_path)?;
-    let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
     let use_nvenc = crate::probe::nvenc_available();
 
     let v_index = ictx.streams().best(media::Type::Video).map(|s| s.index());
@@ -662,19 +660,37 @@ pub fn cut_video(
     let (in_t, out_t) = (in_t + offset, out_t + offset);
     if offset != 0.0 { debug!("export: start offset {offset:.6}s -> [{in_t:.3}, {out_t:.3}]"); }
 
-    let mut video = match v_index {
-        Some(idx) => {
-            let stream = ictx.stream(idx).ok_or_else(|| anyhow!("video stream {idx} vanished"))?;
-            Some(VideoPipe::new(&stream, &mut octx, use_nvenc, crop, speed, opts, global_header, in_t)?)
-        }
-        None => None,
+    // Output + pipes are built before any data is written, so a failed
+    // NVENC open (no NVIDIA GPU/driver, unsupported pixel format such as
+    // 10-bit HEVC on a "main" profile) can be retried on the CPU encoder by
+    // simply rebuilding them (19c). `format::output` truncates the file again.
+    let build = |nvenc: bool| -> Result<(format::context::Output, Option<VideoPipe>, Option<AudioPipe>)> {
+        let mut octx = format::output(&out_path)?;
+        let global_header = octx.format().flags().contains(format::Flags::GLOBAL_HEADER);
+        let video = match v_index {
+            Some(idx) => {
+                let stream = ictx.stream(idx).ok_or_else(|| anyhow!("video stream {idx} vanished"))?;
+                Some(VideoPipe::new(&stream, &mut octx, nvenc, crop, speed, opts, global_header, in_t)?)
+            }
+            None => None,
+        };
+        let audio = match a_index {
+            Some(idx) => {
+                let stream = ictx.stream(idx).ok_or_else(|| anyhow!("audio stream {idx} vanished"))?;
+                Some(AudioPipe::new(&stream, &mut octx, global_header, in_t, out_path, speed, keep_pitch)?)
+            }
+            None => None,
+        };
+        Ok((octx, video, audio))
     };
-    let mut audio = match a_index {
-        Some(idx) => {
-            let stream = ictx.stream(idx).ok_or_else(|| anyhow!("audio stream {idx} vanished"))?;
-            Some(AudioPipe::new(&stream, &mut octx, global_header, in_t, out_path, speed, keep_pitch)?)
+    debug!("export: building output (nvenc={use_nvenc})");
+    let (mut octx, mut video, mut audio) = match build(use_nvenc) {
+        Ok(t) => t,
+        Err(e) if use_nvenc && v_index.is_some() => {
+            log::warn!("export: NVENC setup failed ({e:#}), retrying with the CPU encoder");
+            build(false).map_err(|e2| { log::error!("export: CPU encoder setup failed too: {e2:#}"); e2 })?
         }
-        None => None,
+        Err(e) => { log::error!("export: output setup failed: {e:#}"); return Err(e); }
     };
 
     if video.is_none() && audio.is_none() {
