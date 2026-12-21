@@ -1,3 +1,7 @@
+### `f02f158` · 2026-12-21 · docs: tick 19j, 19l, 19m, 19n and index CHANGELOG.md
+- `FILE_INDEX.md`
+- `PHASES.md`
+
 ### `227c866` · 2026-12-21 · docs: add CHANGELOG.md with the 1.0.0 entry (19n)
 - `CHANGELOG.md`
 
