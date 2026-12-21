@@ -282,7 +282,7 @@ P0 (blocks 1.0.0):
 
 P1 (should land in 1.0.0):
 - [ ] 19g winres file metadata (ProductName, FileDescription, CompanyName, copyright, version).
-- [ ] 19h Brand spelling everywhere (title, README, installer); optional `cutv.exe` rename with installer migration. (Pending SB.)
+- [x] 19h Brand spelling everywhere (title, README, installer): SB chose "CutV" 2026-12-21; `CUTV_NO_UPDATE` and the `CutWithCUTV` registry key names kept as is (identifiers, not shown). Optional `cutv.exe` rename not decided.
 - [ ] 19i Code-signing certificate or README SmartScreen note. (Pending SB.)
 - [ ] 19j Updater: no `cmd /C` env expansion of the video path; log + toast on installer failure; verify the 0.4.1 -> 1.0.0 update end to end.
 - [ ] 19k Source-format verification matrix (10-bit HEVC, VFR, multi-audio, no audio, audio-only, TS offset, <1 s, non-ASCII, network share, >4 GB, IN = OUT, read-only output); results in PLAN.md.
