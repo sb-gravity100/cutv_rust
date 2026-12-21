@@ -281,7 +281,7 @@ P0 (blocks 1.0.0):
 - [ ] 19f Verify rotated phone video; if sideways, honour the display matrix in player, thumbs/filmstrip, crop and export.
 
 P1 (should land in 1.0.0):
-- [ ] 19g winres file metadata (ProductName, FileDescription, CompanyName, copyright, version).
+- [x] 19g (done; CompanyName left out) winres file metadata (ProductName, FileDescription, CompanyName, copyright, version).
 - [x] 19h Brand spelling everywhere (title, README, installer): SB chose "CutV" 2026-12-21; `CUTV_NO_UPDATE` and the `CutWithCUTV` registry key names kept as is (identifiers, not shown). Optional `cutv.exe` rename not decided.
 - [x] 19i SmartScreen: SB chose no certificate (2026-12-21); README "Installing" explains More info, Run anyway.
 - [ ] 19j Updater: no `cmd /C` env expansion of the video path; log + toast on installer failure; verify the 0.4.1 -> 1.0.0 update end to end.
