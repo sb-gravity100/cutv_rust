@@ -51,6 +51,6 @@ File system index with tags and one-line descriptions. Update whenever files are
 
 ## External reference (not part of this repo/build)
 
-- `C:\cli_tools\scripts\py\cutv\cutv.py` — Python/Tkinter+libmpv reference implementation. Source of design patterns for the ports listed above; the Rust app now has full feature parity plus (GIF export, crop, NVENC, bitrate matching, variable speed) except yt-dlp URL support (deferred, see `PHASES.md`).
+- `C:\cli_tools\scripts\py\cutv\cutv.py` — Python/Tkinter+libmpv reference implementation. Source of design patterns for the ports listed above; the Rust app now has full feature parity plus (GIF export, crop, NVENC, bitrate matching, variable speed) except yt-dlp URL support, which was dropped for good (2026-12-21).
 - `C:\cli_tools\scripts\cutv.bat` — the `cutv` command on `PATH`. As of 2026-09-19 launches this Rust build's `target\release\cutv_rust.exe` (previously launched `cutv.py`).
 - `HKCU\Software\Classes\SystemFileAssociations\.mp4\shell\CutWithCUTV` (and `.mov`/`.avi`/`.mkv`/`.webm` siblings) — Explorer context-menu entry ("Cut with CUTV") for video files, added 2026-09-19. Registered per-extension (a PerceivedType-based `...\video\shell\...` key was tried first but didn't surface in the actual right-click menu on this machine — see `PHASES.md` Phase 6). User-scoped registry key, no admin needed; points at `target\release\cutv_rust.exe`.

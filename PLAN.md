@@ -239,7 +239,7 @@ Shown under the CUT and GIF buttons together, recomputed every render (IN/OUT, c
 
 ## Explicitly deferred
 
-- yt-dlp URL download support — lowest priority, separate concern (download + cache dir), not part of this phase.
+- ~~yt-dlp URL download support~~ — dropped for good by SB on 2026-12-21 (not planned in any version).
 
 ## GIF export design (`gif.rs`)
 
@@ -252,7 +252,7 @@ Frame *extraction* — decode + a crop/setpts/scale/fps filter chain, same shape
 
 ## Module plan for remaining phases
 
-All planned phases are complete as of 2026-09-27; only the explicitly-deferred yt-dlp URL support remains unscheduled.
+All planned phases are complete as of 2026-09-27. yt-dlp URL support was dropped for good on 2026-12-21; Phase 19 (1.0.0 launch prep) is the current work.
 
 ## 1.0.0 launch readiness (Phase 19, 2026-12-21)
 
@@ -292,7 +292,7 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 - **Unit tests for pure logic:** `util::fmt_tc`/`fmt_speed`, `probe::atempo_chain`, `crop.rs` geometry and hit-testing, `settings` load of missing/corrupt/partial JSON, `GifOpts::estimate_bytes`, output name templating, `updater::is_newer`. `cargo test` then runs in the release preflight.
 - **CI:** GitHub Actions `windows-latest` running `cargo check`, `clippy`, `cargo test`, with vcpkg binary caching (the first FFmpeg build takes ~30 min). Releases stay local.
 - **First-run experience:** launching from the Start menu with no file opens a picker and exits on cancel; an empty-state window ("Drop a video here / Open") would be friendlier.
-- **yt-dlp URL support** (the one cutv.py feature not ported; deferred since 2026-09). Decide: 1.x or never.
+- ~~yt-dlp URL support~~: SB decided 2026-12-21 never to add it.
 - Audit the non-lock `.unwrap()`s (player 23, proxy 13, filmstrip 9) for inputs that can actually fail.
 
 ### Release checklist for v1.0.0
@@ -310,5 +310,5 @@ Goal: ship v1.0.0 as **"CutV: A video cutting tool tailored for every user"**. L
 2. ~~License for CutV?~~ Decided 2026-12-21: AGPL-3.0 (`LICENSE`, SPDX AGPL-3.0-or-later). Notices still to do (19b).
 3. ~~Brand spelling?~~ Decided 2026-12-21: "CutV" (19h done). Exe rename to `cutv.exe`: still open, optional.
 4. ~~Code-signing certificate?~~ Decided 2026-12-21: no certificate; README documents the SmartScreen steps (19i done).
-5. yt-dlp URL support: in 1.0, later, or never?
+5. ~~yt-dlp URL support?~~ Decided 2026-12-21: never.
 6. CI on GitHub Actions: worth the vcpkg setup now, or after 1.0?

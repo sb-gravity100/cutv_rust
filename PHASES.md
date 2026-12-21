@@ -295,11 +295,11 @@ P2 (after 1.0.0 or if time allows):
 - [ ] 19p Unit tests for pure logic; `cargo test` in the release preflight.
 - [ ] 19q GitHub Actions check/clippy/test with vcpkg caching. (Pending SB.)
 - [ ] 19r Empty-state window when launched with no file.
-- [ ] 19s yt-dlp URL support decision. (Pending SB.)
+- [x] 19s yt-dlp URL support: SB decided never (2026-12-21); removed from the deferred list.
 - [ ] 19t Audit non-lock `.unwrap()`s.
 
 Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 1.0.0`, `npm run release`.
 
 ## Deferred (not scheduled)
 
-- yt-dlp URL download support.
+- (nothing; yt-dlp URL support was dropped for good on 2026-12-21)
