@@ -1,3 +1,10 @@
+### `f963cd7` · 2026-12-21 · docs: record code-signing decision (19i)
+- `PLAN.md`
+- `PHASES.md`
+
+### `d56e3e2` · 2026-12-21 · docs(readme): SmartScreen warning steps for the unsigned installer (19i)
+- `README.md`
+
 ### `568a985` · 2026-12-21 · docs: record CutV spelling decision (19h)
 - `PLAN.md`
 - `PHASES.md`
