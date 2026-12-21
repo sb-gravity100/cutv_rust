@@ -1,3 +1,7 @@
+### `f4f4899` · 2026-12-21 · chore: release v0.4.0
+- `Cargo.toml`
+- `Cargo.lock`
+
 ### `2cf0931` · 2026-12-21 · fix(ui): keep timecode row centre fixed while zooming (18j)
 - `src/app.rs`
 - `PHASES.md`
