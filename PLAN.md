@@ -326,6 +326,11 @@ SB: "a checklist on what the user wants and the structure and layout they want",
 - **Behaviour:** an unticked tool is hidden and its shortcut is off (shortcut help lists only visible tools). Every choice is changeable later; nothing is deleted. Stored as `ui: UiProfile` in `settings.json` (serde defaults = everything on, so old files load unchanged), plus `setup_done`.
 - **Code:** `UiProfile`/`Usage` presets in `settings.rs`; the modal is `CutvApp::render_setup` in `app.rs` (no separate `setup.rs`), and the `render_*` functions are gated on the profile (no layout rewrite; panel side is a child-order switch).
 
+### Bugs found in SB's first runs of release/1.0.0 (2026-12-21)
+
+- **Proxy segment left in %TEMP% on exit:** the exit sweep ran while the decode thread still had a segment open (os error 32). Fixed: `Player::shutdown()` joins the decode thread (up to 1 s) before `CutvApp`'s `Drop` sweeps.
+- **Seeks landing at the wrong time ("No such file or directory"):** segments 2-4 vanished mid-session and every seek into them landed at 10.067 s. Two causes: the exit/Clear-cache sweep deleted every `cutv_proxy_*` file, including ones another running CutV window (now common with Insta-cut) or this window had not opened yet; and a failed segment switch left the old input in place. Fixed: per-process `.inuse.<pid>` markers (non-deletable while held) protect live proxies from other windows' sweeps, Clear cache keeps this window's own, and the player falls back to the source when a segment can't be opened (on seek and when crossing a segment end).
+
 ### Open questions for SB
 
 1. ~~Bundle the FFmpeg DLLs or keep requiring vcpkg?~~ Decided 2026-12-21: bundle (19a).
