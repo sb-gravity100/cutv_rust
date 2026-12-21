@@ -1,3 +1,7 @@
+### `35199f1` · 2026-12-21 · feat(shell): per-user Insta-cut right-click entry via reg.exe (19u)
+- `src/shell.rs`
+- `src/main.rs`
+
 ### `10490d6` · 2026-12-21 · feat(settings): UiProfile, usage presets and setup_done for the setup checklist (19v)
 - `src/settings.rs`
 
