@@ -1,3 +1,7 @@
+### `bee1eff` · 2026-12-21 · docs: record FFmpeg DLL bundling decision (19a)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `a9f1c4e` · 2026-12-21 · docs: 1.0.0 launch readiness plan (Phase 19)
 - `PLAN.md`
 - `PHASES.md`
