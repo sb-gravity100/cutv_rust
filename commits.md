@@ -1,3 +1,16 @@
+### `568a985` · 2026-12-21 · docs: record CutV spelling decision (19h)
+- `PLAN.md`
+- `PHASES.md`
+
+### `4f1f410` · 2026-12-21 · docs(readme): CutV spelling and tagline (19h)
+- `README.md`
+
+### `` · 2026-12-21 · chore: spell the app name CutV in UI, installer and release title (19h)
+- `src/main.rs`
+- `src/app.rs`
+- `installer/cutv.iss`
+- `scripts/release.mjs`
+
 ### `1e64c2e` · 2026-12-21 · docs: record AGPL-3.0 license decision (19b)
 - `PLAN.md`
 - `PHASES.md`
