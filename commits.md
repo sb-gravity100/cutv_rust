@@ -1,3 +1,6 @@
+### `6b13842` · 2026-12-21 · docs: note the double-seek fix (19w)
+- `PHASES.md`
+
 ### `bbf754a` · 2026-12-21 · fix(ui): a timeline click seeks once, not on both press and release
 - `src/app.rs`
 
