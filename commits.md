@@ -1,3 +1,7 @@
+### `c49b8f9` · 2026-12-23 · fix(export): custom bitrate is honoured instead of acting as a loose cap
+- `src/export.rs`
+- `examples/bitrate_check.rs`
+
 ### `ffeb00f` · 2026-12-23 · docs: plan Phase 20 (bitrate fix, export formats, audio, fragmented files)
 - `PLAN.md`
 - `PHASES.md`
