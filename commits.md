@@ -1,3 +1,6 @@
+### `d6dc81c` · 2026-12-23 · docs: Phase 20 ships in v0.5.0
+- `PHASES.md`
+
 ### `6ad2a14` · 2026-12-23 · docs: AV1 stays on libaom, no SVT-AV1 rebuild
 - `PLAN.md`
 - `PHASES.md`
