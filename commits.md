@@ -1,3 +1,16 @@
+### `31457a2` · 2026-12-23 · feat(export): video codec, container and audio pickers, audio-only export, typed bitrate
+- `src/formats.rs`
+- `src/export.rs`
+- `src/app.rs`
+- `src/settings.rs`
+- `src/util.rs`
+- `src/main.rs`
+- `src/probe.rs`
+- `src/player.rs`
+- `examples/format_check.rs`
+- `examples/export_check.rs`
+- `examples/bitrate_check.rs`
+
 ### `ea0c296` · 2026-12-23 · chore: LF line endings via .gitattributes
 - `.gitattributes`
 
