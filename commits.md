@@ -1,3 +1,10 @@
+### `838b847` · 2026-12-23 · chore: release v0.5.1
+- `Cargo.toml`
+- `Cargo.lock`
+
+### `f5e9735` · 2026-12-23 · Merge origin/release/1.0.0: updater relaunch fix, README, changelog
+- `commits.md`
+
 ### `7a782c3` · 2026-12-23 · docs: changelog for 0.5.0 and 0.5.1
 - `CHANGELOG.md`
 
