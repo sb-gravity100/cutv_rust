@@ -47,3 +47,17 @@ pub fn parse_kbps(s: &str) -> Option<u64> {
     let k = num.replace(',', "").parse::<f64>().ok()? * mult;
     (k.is_finite() && k > 0.0).then(|| (k.round() as u64).clamp(100, 200_000))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_kbps;
+
+    #[test]
+    fn bitrates() {
+        for (s, want) in [
+            ("8000", Some(8000)), ("8000k", Some(8000)), ("8000 kbps", Some(8000)), ("8M", Some(8000)),
+            ("8.5 Mbps", Some(8500)), ("2.5 mb/s", Some(2500)), ("12,000", Some(12000)),
+            ("5", Some(100)), ("999999", Some(200_000)), ("", None), ("abc", None), ("-5", None),
+        ] { assert_eq!(parse_kbps(s), want, "{s:?}"); }
+    }
+}

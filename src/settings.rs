@@ -293,3 +293,23 @@ pub fn save(s: &Settings) {
         Err(e) => warn!("settings: serialize failed: {e}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn export_opts_migrate_and_round_trip() {
+        // Files from before Phase 20 only have `normalize`.
+        let on: Settings = serde_json::from_str(r#"{"normalize":true}"#).unwrap();
+        assert_eq!(on.export_opts(), ExportOpts::default());
+        let off: Settings = serde_json::from_str(r#"{"normalize":false,"out_bitrate_kbps":8000}"#).unwrap();
+        let o = off.export_opts();
+        assert_eq!((o.vcodec, o.container, o.bitrate_kbps), (VCodec::Source, Container::Source, Some(8000)));
+        let want = ExportOpts { vcodec: VCodec::Av1, container: Container::HybridMp4, acodec: ACodec::Flac, audio_kbps: Some(256), ..Default::default() };
+        let mut s = Settings::default();
+        s.set_export_opts(want);
+        let back: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back.export_opts(), want);
+    }
+}

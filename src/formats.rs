@@ -173,3 +173,35 @@ pub fn resolve_logged(v: VCodec, cont: Container, a: ACodec, src_path: &str, src
     debug!("export format: {v:?}/{cont:?}/{a:?} on {src_video:?} source -> {r:?}");
     r
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn r(v: VCodec, c: Container, a: ACodec, src: &str, id: Id) -> (String, Id, ACodec) {
+        let o = resolve(v, c, a, src, id);
+        (o.ext, o.video, o.audio)
+    }
+
+    #[test]
+    fn impossible_choices_resolve() {
+        use {ACodec as A, Container as C, VCodec as V};
+        let t = |s: &str| s.to_string();
+        // Source + Source keeps everything; WebM only takes Opus.
+        assert_eq!(r(V::Source, C::Source, A::Aac, "a.webm", Id::VP9), (t("webm"), Id::VP9, A::Opus));
+        assert_eq!(r(V::Source, C::Source, A::Aac, "A.MOV", Id::PRORES), (t("mov"), Id::PRORES, A::Aac));
+        // The source's container can't hold the picked codec: MKV.
+        assert_eq!(r(V::H264, C::Source, A::Aac, "a.webm", Id::VP9), (t("mkv"), Id::H264, A::Aac));
+        // The picked container can't hold the source's codec: H.264.
+        assert_eq!(r(V::Source, C::Mp4, A::Aac, "a.webm", Id::VP8), (t("mp4"), Id::H264, A::Aac));
+        assert_eq!(r(V::H264, C::Mp4, A::Pcm, "a.mp4", Id::H264), (t("mp4"), Id::H264, A::Aac));
+        assert_eq!(r(V::Hevc, C::Mkv, A::Pcm, "a.mp4", Id::H264), (t("mkv"), Id::HEVC, A::Pcm));
+        // Every result must be something its container holds.
+        for v in V::ALL { for c in C::ALL { for a in A::ALL {
+            for (s, id) in [("a.avi", Id::MPEG4), ("a.wmv", Id::WMV3), ("a.ts", Id::HEVC), ("a", Id::AV1)] {
+                let (e, vid, aud) = r(v, c, a, s, id);
+                assert!(holds_video(&e, vid) && holds_audio(&e, aud), "{v:?} {c:?} {a:?} {s} -> {e} {vid:?} {aud:?}");
+            }
+        } } }
+    }
+}
