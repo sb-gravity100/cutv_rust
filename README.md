@@ -54,6 +54,7 @@ Frame-accurate scrubbing, near-lossless cuts, GIF export, and it updates itself.
 | 🌀 **GIF export** | High-quality GIFs through [gifski](https://gif.ski)'s perceptual quantizer. |
 | ⏩ **Variable speed** | Speed up or slow down the preview *and* the export, optionally keeping the pitch. |
 | 🎛️ **Export overrides** | Optionally change the cut's frame rate, bitrate and resolution. By default they match the source. |
+| 🎞️ **Formats** | H.264, HEVC, AV1 or VP9 in MP4, fragmented MP4, hybrid MP4 or MKV, with AAC, Opus, MP3, FLAC, AC-3 or PCM audio. Audio-only export too. |
 | 🔄 **Auto-update** | Checks for new releases in the background. Updates are signature-verified and install in one click. |
 | 🧩 **Make it yours** | A short checklist on first launch picks the tools and layout you want: side panel left, right or hidden, compact or roomy, and only the buttons you use. Change it any time in Preferences. |
 | ⚡ **Insta-cut** | Right-click a video → *Insta-cut with CutV* for a small window: set IN/OUT, then **Save MP4** or **Save GIF**. One click opens the full editor if you need more. |

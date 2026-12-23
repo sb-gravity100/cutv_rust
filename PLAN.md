@@ -333,16 +333,27 @@ SB: "a checklist on what the user wants and the structure and layout they want",
 
 ### Export formats, audio and fragmented files (Phase 20, target v1.0.0, 2026-12-23)
 
-**Custom bitrate bug.** Measured with `examples/bitrate_check.rs` (10 s cuts, h264_nvenc): 2000 kbps asked gave 2981 (+49%), 8000 gave 11657 (+46%), 500 gave 920 on `sample.mp4`; `sample_60fps.mp4` was the same. NVENC got `cq=18` together with the bitrate, so it aimed for quality and used the bitrate only through the 1.5x `maxrate` cap. The CPU VP9/AV1 paths had the same shape (`crf` + `b`), and mpeg4/mpeg2 ignored the setting. The encoder was also never given a frame rate. Fix: a custom bitrate means average-bitrate control with no `cq`/`crf`/qscale; Auto keeps the quality modes.
+**Custom bitrate bug.** Measured with `examples/bitrate_check.rs` (10 s cuts, h264_nvenc): 2000 kbps asked gave 2981 (+49%), 8000 gave 11657 (+46%), 500 gave 920 on `sample.mp4`; `sample_60fps.mp4` was the same. NVENC got `cq=18` together with the bitrate, so it aimed for quality and used the bitrate only through the 1.5x `maxrate` cap. The CPU VP9/AV1 paths had the same shape (`crf` + `b`), and mpeg4/mpeg2 ignored the setting. The encoder was also never given a frame rate. Fix: a custom bitrate means no `cq`/`crf`/qscale, and CBR with a 2 s buffer on NVENC (VBR was still up to 26% off on 3-10 s cuts); Auto keeps the quality modes. Measured after the fix, 2000 kbps and up:
+
+| Encoder | Off by |
+| --- | --- |
+| NVENC H.264, HEVC | up to 6% (3-10 s cuts) |
+| x264 | 5-6% low on a 30 s cut, up to 21% low on 6 s |
+| VP9 | 6-23% low (6 s) |
+| AV1 (libaom) | 15-19% high (6 s) |
+
+H.264 has a floor: 500 kbps gave 820-1020 kbps at 1080p60 and 2340x1080, the same as forcing its worst quality (QP 51). Lower the resolution to go below it.
 
 **Export format.** `ExportOpts` holds `vcodec`, `container`, `acodec`, `audio_kbps` in place of `normalize`. Defaults are H.264 + AAC + MP4, the old "normalize on"; the checkbox stays as a preset that sets all three, and unticking it sets video and container to Source. Old settings files migrate from `normalize`.
 - `export::resolve()` is the one place that turns the choices plus the source's codec/extension into something the container can hold. Codec not allowed in the source's container: MKV. Source codec not allowed in the chosen container: H.264. Audio codec not allowed: AAC (Opus in WebM). The UI, the file extension and the encoder all use its result.
 - Fragmented MP4 = `frag_keyframe+delay_moov+default_base_moof`. Hybrid MP4 = the same plus `hybrid_fragmented`: fragmented while writing, rewritten as a normal MP4 at the end.
-- H.264/HEVC/AV1 try NVENC first with the existing CPU retry. AV1 NVENC needs an RTX 40 card or newer; elsewhere AV1 is libaom, which is slow.
-- MP3 uses `libmp3lame` if the FFmpeg build has it, else Windows' own encoder (`mp3_mf`), because the vcpkg build has no LAME.
+- H.264/HEVC/AV1 try NVENC first with the existing CPU retry. AV1 NVENC needs an RTX 40 card or newer; elsewhere AV1 is libaom at about 4 fps for 2340x1080. Its realtime mode was ~12x faster but looked worse than NVENC H.264 at the same bitrate (SSIM 0.989 vs 0.994), so it is not used. `libsvtav1` would fix this and needs an FFmpeg rebuild. AV1 NVENC itself is untested (no such card here).
+- MP3 uses `libmp3lame` if the FFmpeg build has it, else Windows' own encoder (`mp3_mf`), because the vcpkg build has no LAME. `mp3_mf` stamps packets up to 90 ms late, so `export.rs` numbers them itself; cross-correlation against a FLAC export then shows 0 samples of lag.
 - PCM is offered in MKV/MOV/AVI, not MP4 (few players support it there).
 
-**Opening.** Complete fragmented and hybrid MP4s already open, seek and play. MKVs with no duration (live, or OBS/crash leftovers) failed with "no duration", and a cut-off fragmented MP4 reported 33.4 s for 25.9 s of video. `probe::duration_secs()` measures the end of the file in those cases.
+**Opening.** Complete fragmented and hybrid MP4s already open, seek and play. MKVs with no duration (live, or OBS/crash leftovers) failed with "no duration", and a cut-off fragmented MP4 reported 33.4 s for 25.9 s of video. `probe::duration_secs()` measures the end of the file in those cases (MKV: from the last cluster in the final 32 MB, so a many-GB recording opens at once).
+
+**Found while testing:** audio from MKV/AVI sources that needed no resampling reached the encoder in the wrong time base; an .m4a came out 0.07 s long instead of 2 s, and MP4 exports from AVI failed. Fixed with an `asettb` stage. An interrupted hybrid MP4 was checked by killing an export at 30%: it opened with 57 s of video, a plain MP4 killed at the same point did not open.
 
 ### Open questions for SB
 

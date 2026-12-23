@@ -311,11 +311,13 @@ Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 
 
 SB asked 2026-12-23. Details and measurements in PLAN.md "Export formats, audio and fragmented files (Phase 20)".
 
-- [ ] 20a Custom bitrate is honoured: average-bitrate rate control instead of a quality target, encoder told the real frame rate; `examples/bitrate_check.rs` measures it. Bitrate can be typed, not only stepped.
-- [ ] 20b Export pickers for video codec (Source, H.264, HEVC, AV1, VP9), container (Source, MP4, fragmented MP4, hybrid MP4, MKV) and audio codec (AAC, Opus, MP3, FLAC, AC-3, PCM) + audio bitrate. "Normalize" becomes the one-click H.264/AAC/MP4 preset. Impossible combinations resolve to a working one and the panel shows the result.
-- [ ] 20c Audio-only export button (the unwired `cut_audio` also wrongly kept the video).
-- [ ] 20d Open MKV files without a duration (live, or cut off by a crash) and use the real length of fragmented MP4s cut off by a crash.
-- [ ] 20e `examples/format_check.rs`: exports the codec/container/audio combinations and re-opens each one.
+- [x] 20a Custom bitrate is honoured: average-bitrate rate control instead of a quality target, encoder told the real frame rate; `examples/bitrate_check.rs` measures it. Bitrate can be typed, not only stepped.
+- [x] 20b Export pickers for video codec (Source, H.264, HEVC, AV1, VP9), container (Source, MP4, fragmented MP4, hybrid MP4, MKV) and audio codec (AAC, Opus, MP3, FLAC, AC-3, PCM) + audio bitrate. "Normalize" becomes the one-click H.264/AAC/MP4 preset. Impossible combinations resolve to a working one and the panel shows the result.
+- [x] 20c Audio-only export button (the unwired `cut_audio` also wrongly kept the video).
+- [x] 20d Open MKV files without a duration (live, or cut off by a crash) and use the real length of fragmented MP4s cut off by a crash.
+- [x] 20e `examples/format_check.rs`: exports the codec/container/audio combinations and re-opens each one.
+
+Still open: the new panel rows have not been looked at in the running app; AV1 on the CPU is slow (about 4 fps at 2340x1080), `libsvtav1` would need an FFmpeg rebuild.
 
 Not chosen by SB: keeping several audio tracks; ProRes/DNxHR/FFV1 export.
 
