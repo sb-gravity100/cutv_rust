@@ -1,3 +1,10 @@
+### `6b6c0b6` · 2026-12-23 · docs: Phase 20 results in PLAN, PHASES, FILE_INDEX, README, CLAUDE
+- `PLAN.md`
+- `PHASES.md`
+- `FILE_INDEX.md`
+- `README.md`
+- `CLAUDE.md`
+
 ### `314d3be` · 2026-12-23 · test: unit tests for format resolution, typed bitrates and settings migration
 - `src/formats.rs`
 - `src/util.rs`
