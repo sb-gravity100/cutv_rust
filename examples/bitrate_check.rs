@@ -1,6 +1,7 @@
 //! Measures how close real exports land to the requested custom bitrate.
 //! Usage: cargo run --release --example bitrate_check -- <video> [in_s] [out_s]
 #[path = "../src/export.rs"] #[allow(dead_code)] mod export;
+#[path = "../src/formats.rs"] #[allow(dead_code)] mod formats;
 #[path = "../src/crop.rs"] #[allow(dead_code)] mod crop;
 #[path = "../src/probe.rs"] #[allow(dead_code)] mod probe;
 

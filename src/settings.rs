@@ -8,6 +8,7 @@ use log::{debug, info, warn};
 use serde::{Deserialize, Serialize};
 
 use crate::export::ExportOpts;
+use crate::formats::{ACodec, Container, VCodec};
 
 pub const RECENT_MAX: usize = 10;
 
@@ -110,7 +111,13 @@ impl Usage {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Settings {
+    /// H.264 + AAC + MP4 preset. Since Phase 20 only written for older versions
+    /// and read once to migrate a file without the three fields below.
     pub normalize: bool,
+    pub out_vcodec: Option<VCodec>,
+    pub out_container: Option<Container>,
+    pub out_acodec: Option<ACodec>,
+    pub out_audio_kbps: Option<u32>,
     pub out_fps: Option<f64>,
     pub out_bitrate_kbps: Option<u64>,
     pub out_height: Option<u32>,
@@ -157,7 +164,11 @@ impl Default for Settings {
     fn default() -> Self {
         let o = ExportOpts::default();
         Settings {
-            normalize: o.normalize,
+            normalize: o.is_normalized(),
+            out_vcodec: None,
+            out_container: None,
+            out_acodec: None,
+            out_audio_kbps: o.audio_kbps,
             out_fps: o.fps,
             out_bitrate_kbps: o.bitrate_kbps,
             out_height: o.height,
@@ -191,11 +202,23 @@ impl Default for Settings {
 
 impl Settings {
     pub fn export_opts(&self) -> ExportOpts {
-        ExportOpts { normalize: self.normalize, fps: self.out_fps, bitrate_kbps: self.out_bitrate_kbps, height: self.out_height }
+        let mut o = ExportOpts {
+            audio_kbps: self.out_audio_kbps, fps: self.out_fps,
+            bitrate_kbps: self.out_bitrate_kbps, height: self.out_height, ..Default::default()
+        };
+        o.set_normalized(self.normalize);
+        if let Some(v) = self.out_vcodec { o.vcodec = v; }
+        if let Some(v) = self.out_container { o.container = v; }
+        if let Some(v) = self.out_acodec { o.acodec = v; }
+        o
     }
 
     pub fn set_export_opts(&mut self, o: ExportOpts) {
-        self.normalize = o.normalize;
+        self.normalize = o.is_normalized();
+        self.out_vcodec = Some(o.vcodec);
+        self.out_container = Some(o.container);
+        self.out_acodec = Some(o.acodec);
+        self.out_audio_kbps = o.audio_kbps;
         self.out_fps = o.fps;
         self.out_bitrate_kbps = o.bitrate_kbps;
         self.out_height = o.height;

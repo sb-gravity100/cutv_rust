@@ -14,6 +14,7 @@ use ffmpeg_next as ff;
 use ff::{Dictionary, Packet, Rational, codec, format, frame, media};
 
 use crate::crop::CropRect;
+use crate::formats::{self, ACodec, Container, OutFormat, VCodec};
 use log::debug;
 use crate::probe::atempo_chain;
 
@@ -76,19 +77,20 @@ fn set_rate(d: &mut Dictionary, rate: Rate, key: &str, quality: &str) {
     }
 }
 
-fn nvenc_opts(rate: Rate, profile: &str) -> Dictionary<'static> {
+fn nvenc_opts(rate: Rate, cq: &str, profile: Option<&str>) -> Dictionary<'static> {
     let mut d = Dictionary::new();
     d.set("preset", "p6");
     d.set("tune", "hq");
     // Custom bitrate: CBR with the 2 s buffer. Measured on 3-30 s cuts it lands
     // within ~6% of the request; VBR was up to 26% off on the same clips.
     d.set("rc", if matches!(rate, Rate::Target(_)) { "cbr" } else { "vbr" });
-    set_rate(&mut d, rate, "cq", "18");
-    d.set("spatial_aq", "1");
-    d.set("temporal_aq", "1");
+    set_rate(&mut d, rate, "cq", cq);
+    // The option is spelled with `_` in hevc_nvenc and `-` in av1_nvenc;
+    // names an encoder doesn't know are ignored.
+    for k in ["spatial_aq", "temporal_aq", "spatial-aq", "temporal-aq"] { d.set(k, "1"); }
     d.set("aq-strength", "8");
     d.set("rc-lookahead", "32");
-    d.set("profile", profile);
+    if let Some(p) = profile { d.set("profile", p); }
     d
 }
 
@@ -141,13 +143,15 @@ struct VideoEncSpec {
     qscale: Option<i32>,
 }
 
-/// User overrides for the cut's output video. Each `None` means "same as
-/// source" (the default) — no extra filter / the source-derived bitrate.
+/// User choices for the cut's output. For fps/bitrate/height `None` means
+/// "same as source": no extra filter / the source-derived bitrate.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ExportOpts {
-    /// Re-encode to H.264 (yuv420p) + AAC in an .mp4 instead of keeping the
-    /// source's codec family. On by default.
-    pub normalize: bool,
+    pub vcodec: VCodec,
+    pub container: Container,
+    pub acodec: ACodec,
+    /// Audio bitrate; `None` = the source's own. Unused by FLAC/PCM.
+    pub audio_kbps: Option<u32>,
     pub fps: Option<f64>,
     pub bitrate_kbps: Option<u64>,
     /// Target output height; width follows the (post-crop) aspect ratio,
@@ -157,15 +161,52 @@ pub struct ExportOpts {
 
 impl Default for ExportOpts {
     fn default() -> Self {
-        Self { normalize: true, fps: None, bitrate_kbps: None, height: None }
+        Self {
+            vcodec: VCodec::H264, container: Container::Mp4, acodec: ACodec::Aac,
+            audio_kbps: None, fps: None, bitrate_kbps: None, height: None,
+        }
     }
 }
 
-fn video_enc_spec(id: codec::Id, use_nvenc: bool, rate: Rate) -> VideoEncSpec {
+impl ExportOpts {
+    /// The "Normalize" preset: H.264 + AAC in a plain .mp4, plays everywhere.
+    pub fn is_normalized(&self) -> bool {
+        (self.vcodec, self.container, self.acodec) == (VCodec::H264, Container::Mp4, ACodec::Aac)
+    }
+
+    /// On: H.264 + AAC + MP4. Off: keep the source's codec and container.
+    pub fn set_normalized(&mut self, on: bool) {
+        (self.vcodec, self.container) = if on { (VCodec::H264, Container::Mp4) } else { (VCodec::Source, Container::Source) };
+        self.acodec = ACodec::Aac;
+    }
+}
+
+/// Output pixel format. An explicitly picked H.264 is always 8-bit 4:2:0 (what
+/// players expect; NVENC H.264 can't take 10-bit / 4:4:4 anyway). Otherwise the
+/// source's format is kept if the encoder takes it, else the nearest 4:2:0 one,
+/// so 10-bit sources stay 10-bit in HEVC/AV1/VP9.
+fn out_pixel(src: format::Pixel, enc: &ff::Codec, picked: VCodec) -> format::Pixel {
+    use format::Pixel as P;
+    if picked == VCodec::H264 { return P::YUV420P; }
+    let known: Vec<P> = enc.video().ok().and_then(|v| v.formats().map(|f| f.collect())).unwrap_or_default();
+    let ten_bit = unsafe {
+        let d = ff::ffi::av_pix_fmt_desc_get(src.into());
+        !d.is_null() && (*d).comp[0].depth > 8
+    };
+    // Picked codecs always go out as 4:2:0; "Source" keeps e.g. 4:2:2 / 4:4:4.
+    if picked == VCodec::Source && (known.is_empty() || known.contains(&src)) { return src; }
+    if ten_bit && let Some(p) = [P::YUV420P10LE, P::P010LE].into_iter().find(|p| known.contains(p)) { return p; }
+    P::YUV420P
+}
+
+fn video_enc_spec(id: codec::Id, use_nvenc: bool, rate: Rate, ten_bit: bool) -> VideoEncSpec {
     use codec::Id as I;
     let (name, opts, qscale): (&'static str, Dictionary<'static>, Option<i32>) = match id {
-        I::H264 if use_nvenc => ("h264_nvenc", nvenc_opts(rate, "high"), None),
-        I::HEVC if use_nvenc => ("hevc_nvenc", nvenc_opts(rate, "main"), None),
+        I::H264 if use_nvenc => ("h264_nvenc", nvenc_opts(rate, "18", Some("high")), None),
+        I::HEVC if use_nvenc => ("hevc_nvenc", nvenc_opts(rate, "18", Some(if ten_bit { "main10" } else { "main" })), None),
+        // Needs an RTX 40 or newer; older cards fail to open it and the whole
+        // export retries on the CPU encoders. AV1's cq scale runs to 63.
+        I::AV1 if use_nvenc => ("av1_nvenc", nvenc_opts(rate, "28", None), None),
         I::H264 => ("libx264", cpu_h26x_opts(rate), None),
         I::HEVC => ("libx265", cpu_h26x_opts(rate), None),
         I::VP9 => ("libvpx-vp9", libvpx_opts("33", rate, "4"), None),
@@ -174,7 +215,7 @@ fn video_enc_spec(id: codec::Id, use_nvenc: bool, rate: Rate) -> VideoEncSpec {
         I::MPEG4 => { let (d, q) = mpeg_opts(rate); ("mpeg4", d, q) },
         I::MPEG2VIDEO => { let (d, q) = mpeg_opts(rate); ("mpeg2video", d, q) },
         I::PRORES => ("prores_ks", { let mut d = Dictionary::new(); d.set("profile", "3"); d }, None),
-        _ if use_nvenc => ("h264_nvenc", nvenc_opts(rate, "high"), None),
+        _ if use_nvenc => ("h264_nvenc", nvenc_opts(rate, "18", Some("high")), None),
         _ => ("libx264", cpu_h26x_opts(rate), None),
     };
     VideoEncSpec { name, opts, qscale }
@@ -182,28 +223,6 @@ fn video_enc_spec(id: codec::Id, use_nvenc: bool, rate: Rate) -> VideoEncSpec {
 
 fn pix_fmt_name(p: format::Pixel) -> &'static str {
     p.descriptor().map(|d| d.name()).unwrap_or("yuv420p")
-}
-
-/// Normalized output audio codec *candidates* for the given output
-/// container path, most-preferred first — mirrors the CLI-era
-/// `probe::normalized_audio_codec`: unlike video (which stays in the
-/// source's own codec family for a visually-lossless passthrough cut),
-/// audio is always re-encoded to one consistent codec regardless of the
-/// source's, so every export has predictable, broadly-compatible audio.
-/// The one exception is `.webm`, whose container spec only accepts Vorbis
-/// or Opus (AAC won't mux into it at all).
-///
-/// A list rather than a single name because the FFmpeg *libraries* linked
-/// in-process here (via `ffmpeg-sys-next`/vcpkg) are a different build from
-/// the `ffmpeg`/`ffprobe` *binaries* on `PATH` that `proxy.rs`/`thumbs.rs`/
-/// `gif.rs` shell out to — this build has no `libopus`/`libvorbis`
-/// (external GPL/non-default encoder libs vcpkg didn't enable), only
-/// FFmpeg's own native `opus`/`vorbis` encoders, which are marked
-/// experimental (`AudioPipe::new` relaxes `strict_std_compliance` for
-/// them specifically).
-fn normalized_audio_codec_candidates(out_path: &str) -> &'static [&'static str] {
-    let ext = std::path::Path::new(out_path).extension().and_then(|e| e.to_str()).unwrap_or("");
-    if ext.eq_ignore_ascii_case("webm") { &["libopus", "opus"] } else { &["aac"] }
 }
 
 struct VideoPipe {
@@ -225,6 +244,7 @@ impl VideoPipe {
         crop: Option<CropRect>,
         speed: f64,
         opts: ExportOpts,
+        out: &OutFormat,
         global_header: bool,
         in_t: f64,
     ) -> Result<Self> {
@@ -233,9 +253,9 @@ impl VideoPipe {
             .video()?;
 
         let src_id = stream.parameters().id();
-        // Normalizing to H.264: a non-H.264 source's bitrate doesn't carry
-        // over (e.g. AV1 is ~2x as efficient), so use quality mode instead.
-        let carry_src_br = !opts.normalize || src_id == codec::Id::H264;
+        // A bitrate only carries over within the same codec (e.g. AV1 is ~2x as
+        // efficient as H.264), so changing codec uses quality mode instead.
+        let carry_src_br = out.video == src_id;
         let br_kbps = (carry_src_br && stream.parameters().bit_rate() > 0)
             .then(|| (stream.parameters().bit_rate() as u64 / 1000).max(100));
         let rate = match opts.bitrate_kbps {
@@ -243,11 +263,14 @@ impl VideoPipe {
             None => Rate::Auto(br_kbps),
         };
         debug!("export: rate control {rate:?} (source {br_kbps:?} kbps)");
-        let enc_id = if opts.normalize { codec::Id::H264 } else { src_id };
-        let spec = video_enc_spec(enc_id, use_nvenc, rate);
-
-        let enc_codec = ff::encoder::find_by_name(spec.name)
-            .ok_or_else(|| anyhow!("no video encoder registered for {}", spec.name))?;
+        let find = |spec: &VideoEncSpec| ff::encoder::find_by_name(spec.name)
+            .ok_or_else(|| anyhow!("no video encoder registered for {}", spec.name));
+        let spec = video_enc_spec(out.video, use_nvenc, rate, false);
+        let enc_codec = find(&spec)?;
+        let pixel = out_pixel(decoder.format(), &enc_codec, opts.vcodec);
+        let ten_bit = matches!(pixel, format::Pixel::YUV420P10LE | format::Pixel::P010LE);
+        let spec = if ten_bit { video_enc_spec(out.video, use_nvenc, rate, true) } else { spec };
+        debug!("export: encoder {} {:?} -> {pixel:?}", spec.name, decoder.format());
 
         let mut ost = octx.add_stream(enc_codec)?;
         let mut enc_ctx = codec::context::Context::new_with_codec(enc_codec)
@@ -269,10 +292,7 @@ impl VideoPipe {
         if let Some((w, h)) = scaled { debug!("export: scaling to {w}x{h}"); }
         enc_ctx.set_width(out_w);
         enc_ctx.set_height(out_h);
-        // Normalized output is always 8-bit 4:2:0 (what H.264 players expect;
-        // NVENC H.264 can't take 10-bit / 4:4:4 anyway).
-        let to_420 = opts.normalize && decoder.format() != format::Pixel::YUV420P;
-        enc_ctx.set_format(if opts.normalize { format::Pixel::YUV420P } else { decoder.format() });
+        enc_ctx.set_format(pixel);
         enc_ctx.set_aspect_ratio(decoder.aspect_ratio());
         enc_ctx.set_time_base(stream.time_base());
         // Without it encoders take 1/time_base (e.g. 15360) as the frame rate
@@ -296,6 +316,11 @@ impl VideoPipe {
 
         let encoder = enc_ctx.open_as_with(enc_codec, spec.opts)?;
         ost.set_parameters(&encoder);
+        if out.video == codec::Id::HEVC && matches!(out.ext.as_str(), "mp4" | "m4v" | "mov") {
+            // QuickTime / Apple players only accept HEVC tagged hvc1, not
+            // the muxer's default hev1.
+            unsafe { (*ost.parameters().as_mut_ptr()).codec_tag = u32::from_le_bytes(*b"hvc1"); }
+        }
         // set_parameters copies AVCodecParameters, which doesn't include
         // time_base (a separate AVStream field) — without this, muxing
         // warns "stream N, timescale not set" and falls back to guessing.
@@ -317,9 +342,8 @@ impl VideoPipe {
             let tb = stream.time_base();
             vf.push(format!("fps={fps:.6},settb={}/{}", tb.numerator(), tb.denominator()));
         }
-        if to_420 {
-            debug!("export: normalize, converting {:?} -> yuv420p", decoder.format());
-            vf.push("format=yuv420p".to_string());
+        if pixel != decoder.format() {
+            vf.push(format!("format={}", pix_fmt_name(pixel)));
         }
         let graph = if vf.is_empty() {
             None
@@ -440,6 +464,14 @@ fn drain_video_packets(
     Ok(())
 }
 
+/// Samples per MPEG-1 Layer III frame (32 / 44.1 / 48 kHz).
+const MP3_FRAME: i64 = 1152;
+/// Encoder delay of Windows' MP3 encoder in samples. FFmpeg's `mp3_mf` wrapper
+/// stamps its first packet up to 90 ms late, by a varying amount, so its packets
+/// are numbered from the first input sample minus this instead. Measured by
+/// cross-correlating the export with the source audio (Phase 20b).
+const MF_MP3_DELAY: i64 = 1201;
+
 struct AudioPipe {
     decoder: ff::decoder::Audio,
     graph: ff::filter::Graph,
@@ -448,24 +480,26 @@ struct AudioPipe {
     ist_time_base: Rational,
     ost_time_base: Rational,
     in_t_pts: i64,
+    /// `mp3_mf` only: the next packet's pts, counted here (see `MF_MP3_DELAY`).
+    mf_pts: Option<i64>,
+    is_mf_mp3: bool,
 }
 
 impl AudioPipe {
     #[allow(clippy::too_many_arguments)]
     fn new(
         stream: &format::stream::Stream, octx: &mut format::context::Output,
-        global_header: bool, in_t: f64, out_path: &str, speed: f64, keep_pitch: bool,
+        global_header: bool, in_t: f64, acodec: ACodec, user_kbps: Option<u32>, speed: f64, keep_pitch: bool,
     ) -> Result<Self> {
         let decoder = codec::context::Context::from_parameters(stream.parameters())?
             .decoder()
             .audio()?;
 
-        let (enc_name, enc_codec) = normalized_audio_codec_candidates(out_path)
+        let src_32 = matches!(decoder.format(), format::Sample::I32(_));
+        let (enc_name, enc_codec) = acodec.encoders(src_32)
             .iter()
             .find_map(|&name| ff::encoder::find_by_name(name).map(|c| (name, c)))
-            .ok_or_else(|| anyhow!(
-                "no registered audio encoder among candidates for output: {out_path}"
-            ))?;
+            .ok_or_else(|| anyhow!("this build has no {} encoder", acodec.name()))?;
 
         let mut ost = octx.add_stream(enc_codec)?;
         let mut enc_ctx = codec::context::Context::new_with_codec(enc_codec)
@@ -473,7 +507,7 @@ impl AudioPipe {
             .audio()?;
         // FFmpeg's own native `opus`/`vorbis` encoders (the fallback when
         // `libopus`/`libvorbis` aren't registered — see
-        // `normalized_audio_codec_candidates`) are marked experimental;
+        // `ACodec::encoders`) are marked experimental;
         // `open_as` below refuses them at the default `Strict` compliance
         // level otherwise.
         if enc_name == "opus" || enc_name == "vorbis" {
@@ -481,32 +515,41 @@ impl AudioPipe {
         }
 
         let enc_audio = enc_codec.audio()?;
-        let channel_layout = enc_audio
-            .channel_layouts()
-            .map(|cls| cls.best(decoder.channel_layout().channels()))
-            .unwrap_or(ff::channel_layout::ChannelLayout::STEREO);
+        let src_layout = decoder.channel_layout();
+        let channel_layout = if acodec.lossless() && src_layout.bits() != 0 && src_layout.channels() <= 8 {
+            src_layout // FLAC / PCM keep surround as it is
+        } else {
+            enc_audio
+                .channel_layouts()
+                .map(|cls| cls.best(src_layout.channels()))
+                .unwrap_or(ff::channel_layout::ChannelLayout::STEREO)
+        };
+        let rate = acodec.rate(decoder.rate()) as i32;
 
         if global_header { enc_ctx.set_flags(codec::Flags::GLOBAL_HEADER); }
-        enc_ctx.set_rate(decoder.rate() as i32);
+        enc_ctx.set_rate(rate);
         enc_ctx.set_channel_layout(channel_layout);
         enc_ctx.set_format(
-            enc_audio.formats().and_then(|mut f| f.next())
+            // 32-bit integer sources (24-bit audio) keep their depth in FLAC.
+            enc_audio.formats().and_then(|f| {
+                let all: Vec<_> = f.collect();
+                all.iter().copied().find(|x| src_32 && matches!(x, format::Sample::I32(_))).or(all.first().copied())
+            })
                 .ok_or_else(|| anyhow!("{enc_name}: no supported sample formats"))?,
         );
-        // Normalized audio is always re-encoded (never a lossless
-        // passthrough), so it always gets a target bitrate — matching the
-        // source's when known, falling back to a broadly-reasonable
-        // default otherwise, same as the CLI-era `encode_args`.
-        let br = (stream.parameters().bit_rate() > 0)
-            .then_some(stream.parameters().bit_rate() as usize / 1000)
-            .map(|kbps| kbps.max(64))
-            .unwrap_or(192);
-        enc_ctx.set_bit_rate(br * 1000);
-        enc_ctx.set_time_base((1, decoder.rate() as i32));
+        // Audio is always re-encoded (never passed through), so lossy codecs
+        // always get a target bitrate.
+        if !acodec.lossless() {
+            let src_bps = u64::try_from(stream.parameters().bit_rate()).ok();
+            let kbps = acodec.target_kbps(user_kbps, src_bps);
+            debug!("export: audio {enc_name} {kbps} kbps {rate} Hz (user {user_kbps:?}, source {src_bps:?} bps)");
+            enc_ctx.set_bit_rate(kbps as usize * 1000);
+        }
+        enc_ctx.set_time_base((1, rate));
 
         let encoder = enc_ctx.open_as(enc_codec)?;
         ost.set_parameters(&encoder);
-        ost.set_time_base((1, decoder.rate() as i32));
+        ost.set_time_base((1, rate));
 
         // Keep pitch: atempo's WSOLA time-stretch changes tempo only (and
         // preserves the sample rate). Let pitch shift: asetrate scales the
@@ -543,7 +586,11 @@ impl AudioPipe {
             "aformat=sample_fmts={}:sample_rates={}:channel_layouts=0x{:x}",
             encoder.format().name(), encoder.rate(), encoder.channel_layout().bits(),
         );
-        let mut stages = vec![core_af, aformat];
+        // The encoder reads pts in 1/rate, but the graph passes the stream's own
+        // time base through unless a filter resamples: an MKV (1/1000) or AVI
+        // source had its audio squeezed into a fraction of a second.
+        let settb = format!("asettb=1/{}", encoder.rate());
+        let mut stages = vec![core_af, aformat, settb];
         let frame_size = encoder.frame_size();
         if frame_size > 0 {
             stages.push(format!("asetnsamples=n={frame_size}:p=0"));
@@ -558,6 +605,8 @@ impl AudioPipe {
             ist_time_base: stream.time_base(),
             ost_time_base: stream.time_base(), // corrected after write_header()
             in_t_pts: to_pts(in_t, stream.time_base()),
+            mf_pts: None,
+            is_mf_mp3: enc_name == "mp3_mf",
         })
     }
 
@@ -600,12 +649,20 @@ impl AudioPipe {
         Ok(graph)
     }
 
+    fn encode(&mut self, f: &frame::Audio, octx: &mut format::context::Output, on_progress: &mut dyn FnMut(f32), cut_dur: f64) -> Result<()> {
+        if self.is_mf_mp3 && self.mf_pts.is_none() {
+            self.mf_pts = f.pts().map(|p| p - MF_MP3_DELAY);
+            debug!("export: numbering MP3 packets from {:?}", self.mf_pts);
+        }
+        self.encoder.send_frame(f)?;
+        drain_audio_packets(&mut self.encoder, &mut self.mf_pts, self.ost_index, self.ost_time_base, octx, on_progress, cut_dur)
+    }
+
     fn push_frame(&mut self, f: &frame::Audio, octx: &mut format::context::Output, on_progress: &mut dyn FnMut(f32), cut_dur: f64) -> Result<()> {
         self.graph.get("in").ok_or_else(|| anyhow!("filter graph missing 'in'"))?.source().add(f)?;
         let mut filtered = frame::Audio::empty();
         while self.graph.get("out").unwrap().sink().frame(&mut filtered).is_ok() {
-            self.encoder.send_frame(&filtered)?;
-            drain_audio_packets(&mut self.encoder, self.ost_index, self.ost_time_base, octx, on_progress, cut_dur)?;
+            self.encode(&filtered, octx, on_progress, cut_dur)?;
         }
         Ok(())
     }
@@ -631,11 +688,10 @@ impl AudioPipe {
         self.graph.get("in").ok_or_else(|| anyhow!("filter graph missing 'in'"))?.source().flush()?;
         let mut filtered = frame::Audio::empty();
         while self.graph.get("out").unwrap().sink().frame(&mut filtered).is_ok() {
-            self.encoder.send_frame(&filtered)?;
-            drain_audio_packets(&mut self.encoder, self.ost_index, self.ost_time_base, octx, on_progress, cut_dur)?;
+            self.encode(&filtered, octx, on_progress, cut_dur)?;
         }
         self.encoder.send_eof()?;
-        drain_audio_packets(&mut self.encoder, self.ost_index, self.ost_time_base, octx, on_progress, cut_dur)
+        drain_audio_packets(&mut self.encoder, &mut self.mf_pts, self.ost_index, self.ost_time_base, octx, on_progress, cut_dur)
     }
 }
 
@@ -650,12 +706,18 @@ impl AudioPipe {
 /// (reproduced: a 2s cut from a WebM/Opus source came out with a container
 /// duration of ~96s, `sample_rate/1000`'s ratio almost exactly).
 fn drain_audio_packets(
-    encoder: &mut ff::encoder::Audio, ost_index: usize, ost_tb: Rational,
+    encoder: &mut ff::encoder::Audio, mf_pts: &mut Option<i64>, ost_index: usize, ost_tb: Rational,
     octx: &mut format::context::Output, on_progress: &mut dyn FnMut(f32), cut_dur: f64,
 ) -> Result<()> {
     let mut pkt = Packet::empty();
     while encoder.receive_packet(&mut pkt).is_ok() {
         pkt.set_stream(ost_index);
+        if let Some(next) = mf_pts {
+            pkt.set_pts(Some(*next));
+            pkt.set_dts(Some(*next));
+            pkt.set_duration(MP3_FRAME);
+            *next += MP3_FRAME;
+        }
         pkt.rescale_ts(encoder.time_base(), ost_tb);
         let t = ts_secs(pkt.pts().unwrap_or(0), ost_tb);
         on_progress((t / cut_dur).clamp(0.0, 1.0) as f32);
@@ -664,16 +726,34 @@ fn drain_audio_packets(
     Ok(())
 }
 
-/// Trims `src_path`'s `[in_t, out_t)` range (seconds) into `out_path`,
-/// codec-matched to the source (NVENC when available for h264/hevc, else
-/// the matching CPU encoder — see `video_enc_spec`), with `crop` applied
-/// to video if set and a `speed`/`keep_pitch` change applied to both
-/// streams if `speed != 1.0` (mirrors `do_cut`'s old CLI `setpts`/
-/// `atempo`/`asetrate` filters). Audio is always re-encoded to a
-/// normalized codec (`normalized_audio_codec`), never passed through.
+/// Trims `src_path`'s `[in_t, out_t)` range (seconds) into `out_path` (whose
+/// extension should be `formats::resolve()`'s) with the codecs picked in
+/// `opts`: NVENC when available for H.264/HEVC/AV1, else the matching CPU
+/// encoder (see `video_enc_spec`). `crop` applies to video, `speed` /
+/// `keep_pitch` to both streams. Audio is always re-encoded.
 /// Calls `on_progress` with a 0.0-1.0 fraction as the output is written.
 #[allow(clippy::too_many_arguments)]
 pub fn cut_video(
+    src_path: &str, out_path: &str, in_t: f64, out_t: f64, crop: Option<CropRect>,
+    speed: f64, keep_pitch: bool, opts: ExportOpts,
+    cancel: &std::sync::atomic::AtomicBool, on_progress: impl FnMut(f32),
+) -> Result<()> {
+    cut(src_path, out_path, in_t, out_t, crop, speed, keep_pitch, opts, false, cancel, on_progress)
+}
+
+/// Audio-only export of the same range (20c); `out_path`'s extension should be
+/// `ACodec::audio_ext()`.
+#[allow(clippy::too_many_arguments)]
+pub fn cut_audio(
+    src_path: &str, out_path: &str, in_t: f64, out_t: f64,
+    speed: f64, keep_pitch: bool, opts: ExportOpts,
+    cancel: &std::sync::atomic::AtomicBool, on_progress: impl FnMut(f32),
+) -> Result<()> {
+    cut(src_path, out_path, in_t, out_t, None, speed, keep_pitch, opts, true, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cut(
     src_path: &str,
     out_path: &str,
     in_t: f64,
@@ -682,16 +762,23 @@ pub fn cut_video(
     speed: f64,
     keep_pitch: bool,
     opts: ExportOpts,
+    audio_only: bool,
     cancel: &std::sync::atomic::AtomicBool,
     mut on_progress: impl FnMut(f32),
 ) -> Result<()> {
     ff::init()?;
 
     let mut ictx = format::input(&src_path)?;
-    let use_nvenc = crate::probe::nvenc_available();
+    let use_nvenc = !audio_only && crate::probe::nvenc_available();
 
-    let v_index = ictx.streams().best(media::Type::Video).map(|s| s.index());
+    let src_video = ictx.streams().best(media::Type::Video).map(|s| (s.index(), s.parameters().id()));
+    let v_index = src_video.map(|(i, _)| i).filter(|_| !audio_only);
+    let mut out = formats::resolve_logged(opts.vcodec, opts.container, opts.acodec, src_path,
+        src_video.map_or(codec::Id::H264, |(_, id)| id));
+    if audio_only { (out.audio, out.movflags) = (opts.acodec, None); }
     let a_index = ictx.streams().best(media::Type::Audio).map(|s| s.index());
+
+    if audio_only && a_index.is_none() { bail!("this file has no audio"); }
 
     // IN/OUT are zero-based (`Player`'s timeline); libav pts carry the
     // container's start offset. Shift into libav's absolute timeline so
@@ -710,14 +797,14 @@ pub fn cut_video(
         let video = match v_index {
             Some(idx) => {
                 let stream = ictx.stream(idx).ok_or_else(|| anyhow!("video stream {idx} vanished"))?;
-                Some(VideoPipe::new(&stream, &mut octx, nvenc, crop, speed, opts, global_header, in_t)?)
+                Some(VideoPipe::new(&stream, &mut octx, nvenc, crop, speed, opts, &out, global_header, in_t)?)
             }
             None => None,
         };
         let audio = match a_index {
             Some(idx) => {
                 let stream = ictx.stream(idx).ok_or_else(|| anyhow!("audio stream {idx} vanished"))?;
-                Some(AudioPipe::new(&stream, &mut octx, global_header, in_t, out_path, speed, keep_pitch)?)
+                Some(AudioPipe::new(&stream, &mut octx, global_header, in_t, out.audio, opts.audio_kbps, speed, keep_pitch)?)
             }
             None => None,
         };
@@ -738,7 +825,10 @@ pub fn cut_video(
     }
 
     octx.set_metadata(ictx.metadata().to_owned());
-    octx.write_header()?;
+    match out.movflags {
+        Some(f) => { let mut d = Dictionary::new(); d.set("movflags", f); octx.write_header_with(d)?; }
+        None => { octx.write_header()?; }
+    }
     if let Some(v) = &mut video {
         v.ost_time_base = octx.stream(v.ost_index).ok_or_else(|| anyhow!("output video stream missing"))?.time_base();
     }
@@ -790,21 +880,4 @@ pub fn cut_video(
     octx.write_trailer()?;
     on_progress(1.0);
     Ok(())
-}
-
-// fn cut audio-only: same as cut_video but without the video stream handling, for
-// the CLI's `-an`/`-vn`-style audio-only export.
-// `cut_video` is already generic enough to handle audio-only (video pipe is None), so this is just a convenience wrapper.
-pub fn cut_audio(
-    src_path: &str,
-    out_path: &str,
-    in_t: f64,
-    out_t: f64,
-    speed: f64,
-    keep_pitch: bool,
-    opts: ExportOpts,
-    cancel: &std::sync::atomic::AtomicBool,
-    on_progress: impl FnMut(f32),
-) -> Result<()> {
-    cut_video(src_path, out_path, in_t, out_t, None, speed, keep_pitch, opts, cancel, on_progress)
 }

@@ -2,6 +2,7 @@
 //! and a GIF export through the same code paths the app uses.
 //! Usage: cargo run --release --example export_check -- sample.mp4
 #[path = "../src/export.rs"] #[allow(dead_code)] mod export;
+#[path = "../src/formats.rs"] #[allow(dead_code)] mod formats;
 #[path = "../src/gif.rs"] #[allow(dead_code)] mod gif;
 #[path = "../src/crop.rs"] #[allow(dead_code)] mod crop;
 #[path = "../src/probe.rs"] #[allow(dead_code)] mod probe;

@@ -464,8 +464,11 @@ fn open_input(ctx: &DecodeCtx, path: &str, seg: Option<usize>, offset: f64, spee
     let (vdec, used_hw) = crate::proxy::open_video_decoder(par, hw)?;
     if seg.is_none() {
         let container_dur = ictx.duration();
-        if container_dur > 0 {
-            ctx.ui.lock().unwrap().duration = container_dur as f64 / AV_TIME_BASE;
+        // `probe_video`'s duration wins: it is measured where the container's
+        // own is wrong (cut-off recordings, 20d).
+        let mut ui = ctx.ui.lock().unwrap();
+        if container_dur > 0 && ui.duration <= 0.0 {
+            ui.duration = container_dur as f64 / AV_TIME_BASE;
         }
     }
 

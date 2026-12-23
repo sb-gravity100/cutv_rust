@@ -38,3 +38,12 @@ pub fn fmt_speed(s: f64) -> String {
 /// updater) calls when it has new state for the UI, so the UI can redraw.
 /// Replaces the old `egui::Context::request_repaint` dependency (Phase 15a).
 pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// "8000", "8000k", "8000 kbps" or "8M" / "8.5 Mbps" -> kbps (100..=200000).
+pub fn parse_kbps(s: &str) -> Option<u64> {
+    let s = s.trim().to_lowercase();
+    let num = s.trim_end_matches(|c: char| c.is_alphabetic() || c == '/' || c == ' ');
+    let mult = if s[num.len()..].trim_start().starts_with('m') { 1000.0 } else { 1.0 };
+    let k = num.replace(',', "").parse::<f64>().ok()? * mult;
+    (k.is_finite() && k > 0.0).then(|| (k.round() as u64).clamp(100, 200_000))
+}

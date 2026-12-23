@@ -37,7 +37,7 @@ use crate::proxy::spawn_proxy;
 use crate::settings::{self, Density, OpenIn, PanelSide, Settings, TimelineSize, UiProfile, Usage};
 use crate::thumbs::{ThumbData, spawn_thumbs};
 use crate::updater::{self, PendingUpdate};
-use crate::util::{fmt_speed, fmt_tc, parse_tc, Waker};
+use crate::util::{fmt_speed, fmt_tc, parse_kbps, parse_tc, Waker};
 
 // ── Palette ───────────────────────────────────────────────────────────────────
 
@@ -116,7 +116,7 @@ enum CutResult { Done(String), Err(String) }
 
 /// What a text field (16f/16i) is editing.
 #[derive(Clone, Copy, PartialEq, Debug)]
-enum EditTarget { Cur, In, Out, Template }
+enum EditTarget { Cur, In, Out, Template, Bitrate }
 
 struct Edit { target: EditTarget, buf: String }
 
@@ -1205,24 +1205,28 @@ impl CutvApp {
         );
     }
 
-    fn cut_ext(&self) -> String {
-        // Normalized exports are always H.264 + AAC in an .mp4.
-        if self.export_opts.normalize { "mp4".to_string() }
-        else { Path::new(&self.path).extension().unwrap_or_default().to_string_lossy().to_string() }
+    /// What a CUT will really produce for this source (20b).
+    fn out_format(&self) -> crate::formats::OutFormat {
+        let o = self.export_opts;
+        crate::formats::resolve(o.vcodec, o.container, o.acodec, &self.path,
+            self.src_rates.v_codec.unwrap_or(ffmpeg_next::codec::Id::H264))
     }
 
     fn do_cut(&mut self) {
         if !self.export_precheck() { return; }
-        let out_path = self.export_out_path("cut", &self.cut_ext());
+        let out_path = self.export_out_path("cut", &self.out_format().ext);
         self.spawn_cut(out_path, false);
     }
 
-    /// Audio-only cut (unwired WIP carried over from the egui version: no
-    /// button or shortcut calls it yet).
-    #[allow(dead_code)]
+    /// Audio-only cut (20c).
     fn do_cut_audio(&mut self) {
+        if !self.src_rates.has_audio {
+            debug!("audio export ignored: no audio stream");
+            self.status = "This video has no audio".into();
+            return;
+        }
         if !self.export_precheck() { return; }
-        let out_path = self.export_out_path("cut", &self.cut_ext());
+        let out_path = self.export_out_path("audio", self.export_opts.acodec.audio_ext());
         self.spawn_cut(out_path, true);
     }
 
@@ -1242,7 +1246,7 @@ impl CutvApp {
         let waker       = self.waker.clone();
         *cut_progress.lock().unwrap() = 0.0;
         self.exporting = true;
-        let cancel = self.start_job("CUT", &out_path);
+        let cancel = self.start_job(if audio_only { "AUDIO" } else { "CUT" }, &out_path);
 
         thread::spawn(move || {
             debug!(
@@ -1278,34 +1282,37 @@ impl CutvApp {
 
     /// Estimated output duration, video size and GIF size (16l, 17d).
     /// Video: custom bitrate if set; else the bitrate export.rs actually
-    /// targets (the source video stream's own bitrate, carried over when
-    /// the source is H.264 or normalize is off); else (normalize of a
-    /// non-H.264 source = CRF/CQ 18 quality mode) a bits-per-pixel model at
-    /// the output size/fps; last resort, the file's average rate scaled by
-    /// area. Audio: the source audio bitrate (export.rs re-encodes at it),
-    /// 192k if unknown. All of it is an estimate, shown with "~".
+    /// targets (the source video stream's own, carried over when the codec
+    /// stays the same); else (codec changed = quality mode) a bits-per-pixel
+    /// model at the output size/fps; last resort, the file's average rate
+    /// scaled by area. Audio: `ACodec::target_kbps`, as export.rs uses.
+    /// All of it is an estimate, shown with "~".
     fn estimate(&self) -> (f64, Option<f64>, f64) {
         let seg = (self.out_t - self.in_t).max(0.0);
         let dur = seg / self.speed.max(0.01);
         let r = self.src_rates;
-        let audio_bps = if r.has_audio { r.a_bps.unwrap_or(192_000) as f64 } else { 0.0 };
+        let o = self.export_opts;
+        let out = self.out_format();
+        let audio_bps = if r.has_audio { out.audio.target_kbps(o.audio_kbps, r.a_bps) as f64 * 1000.0 } else { 0.0 };
         let (cw, ch) = self.crop_rect.map_or((self.src_w as f64, self.src_h as f64), |c| (c.w as f64, c.h as f64));
         let gif = self.settings.gif.estimate_bytes(cw.round().max(1.0) as u32, ch.round().max(1.0) as u32, dur);
-        let o = self.export_opts;
         let mut scale = 1.0;
         if let Some(h) = o.height && (h as f64) < ch { scale = h as f64 / ch; }
         let (ow, oh) = (cw * scale, ch * scale);
         let ofps = o.fps.map_or(self.fps, |f| f.min(self.fps)).max(1.0);
         let video_bps = if let Some(kbps) = o.bitrate_kbps {
             Some(kbps as f64 * 1000.0)
-        } else if let Some(v) = r.v_bps.filter(|_| !o.normalize || r.v_is_h264) {
+        } else if let Some(v) = r.v_bps.filter(|_| r.v_codec == Some(out.video)) {
             Some((v as f64).max(100_000.0))
-        } else if o.normalize {
+        } else if r.v_codec != Some(out.video) {
             // CRF/CQ 18 H.264: ~0.12 bits/pixel/frame at 1080p30 for typical
             // footage; bpp falls slowly with resolution (bigger frames
             // compress better), hence the 0.85 exponent on pixel count.
             let px = ow * oh;
-            Some(0.12 * px.powf(0.85) * (1920.0f64 * 1080.0).powf(0.15) * ofps)
+            // Newer codecs need roughly half to two thirds of that.
+            use ffmpeg_next::codec::Id;
+            let eff = match out.video { Id::HEVC | Id::VP9 => 0.65, Id::AV1 => 0.5, _ => 1.0 };
+            Some(eff * 0.12 * px.powf(0.85) * (1920.0f64 * 1080.0).powf(0.15) * ofps)
         } else {
             None
         };
@@ -1329,6 +1336,7 @@ impl CutvApp {
             EditTarget::In => fmt_tc(self.in_t),
             EditTarget::Out => fmt_tc(self.out_t),
             EditTarget::Template => self.settings.name_template.clone(),
+            EditTarget::Bitrate => self.export_opts.bitrate_kbps.unwrap_or(8000).to_string(),
         };
         debug!("edit begin: {target:?}");
         self.edit = Some(Edit { target, buf });
@@ -1344,6 +1352,17 @@ impl CutvApp {
             self.mark_settings();
             return;
         }
+        if e.target == EditTarget::Bitrate {
+            match parse_kbps(&e.buf) {
+                Some(k) => {
+                    self.export_opts.bitrate_kbps = Some(k);
+                    self.status = format!("Video bitrate: {k} kbps");
+                    self.mark_settings();
+                }
+                None => self.status = format!("Not a bitrate: \"{}\" (use e.g. 8000 or 8M)", trunc(&e.buf, 30)),
+            }
+            return;
+        }
         let Some(t) = parse_tc(&e.buf) else {
             debug!("edit: could not parse time {:?}", e.buf);
             self.status = format!("Not a time: \"{}\" (use hh:mm:ss.mmm, mm:ss or seconds)", trunc(&e.buf, 30));
@@ -1354,7 +1373,7 @@ impl CutvApp {
             EditTarget::Cur => self.seek(t),
             EditTarget::In => { self.in_t = t.min(self.out_t); self.status = format!("IN  =  {}", fmt_tc(self.in_t)); }
             EditTarget::Out => { self.out_t = t.max(self.in_t); self.status = format!("OUT  =  {}", fmt_tc(self.out_t)); }
-            EditTarget::Template => {}
+            EditTarget::Template | EditTarget::Bitrate => {}
         }
     }
 
@@ -2017,7 +2036,11 @@ impl CutvApp {
                 .child(e.buf.clone()).child(div().w(px(1.0)).h(px(14.0)).ml(px(1.0)).bg(c(TXT)))
                 .into_any_element();
         }
-        let hint = if target == EditTarget::Template { "Click to edit the name template" } else { "Click to type an exact time" };
+        let hint = match target {
+            EditTarget::Template => "Click to edit the name template",
+            EditTarget::Bitrate => "Click to type a bitrate, e.g. 8000 or 8M",
+            _ => "Click to type an exact time",
+        };
         div().id(id).w(px(w)).h(px(22.0)).px(px(5.0)).flex().items_center()
             .rounded(px(3.0)).hover(|s| s.bg(c(BTN_HV))).cursor(CursorStyle::IBeam)
             .font_family(MONO).text_size(px(12.0)).text_color(c(color)).overflow_hidden()
@@ -2544,9 +2567,48 @@ impl CutvApp {
             };
             br = br
                 .child(ichip("br_dec", "minus", "", false).on_click(set(step(-500))))
-                .child(div().font_family(MONO).text_size(px(12.0)).child(format!("{b} kbps")))
+                .child(self.field("br_val", EditTarget::Bitrate, format!("{b} kbps"), TXT, 90.0, cx))
                 .child(ichip("br_inc", "plus", "", false).on_click(set(step(500))));
         }
+
+        // Codec / container / audio pickers (20b).
+        use crate::formats::{ACodec, Container, VCodec, holds_audio, video_name};
+        let out = self.out_format();
+        let src_ext = Path::new(&self.path).extension().unwrap_or_default().to_string_lossy().to_lowercase();
+        let mut vc = row();
+        for (i, v) in VCodec::ALL.into_iter().enumerate() {
+            let (name, help) = match v {
+                VCodec::Source => (format!("Source ({})", self.src_rates.v_codec.map_or("?".into(), video_name)), "Keep the source's codec"),
+                VCodec::H264 => ("H.264".into(), "Plays everywhere"),
+                VCodec::Hevc => ("HEVC".into(), "Smaller than H.264; most recent devices"),
+                VCodec::Av1 => ("AV1".into(), "Smallest files; slow to export without an RTX 40 or newer"),
+                VCodec::Vp9 => ("VP9".into(), "Good for the web; always encoded on the CPU, so slower"),
+            };
+            vc = vc.child(chip(("vcodec", i), name, o.vcodec == v).tooltip(tip(help)).on_click(set(Box::new(move |o| o.vcodec = v))));
+        }
+        let mut ct = row();
+        for (i, k) in Container::ALL.into_iter().enumerate() {
+            let (name, help) = match k {
+                Container::Source => (format!("Source (.{src_ext})"), "Keep the source's file type when it can hold the chosen codec, else MKV"),
+                Container::Mp4 => ("MP4".into(), "Plays everywhere"),
+                Container::FragMp4 => ("Fragmented MP4".into(), "For streaming; stays readable if writing is interrupted. Some editors don't open it"),
+                Container::HybridMp4 => ("Hybrid MP4".into(), "Readable if writing is interrupted, and a normal MP4 once finished"),
+                Container::Mkv => ("MKV".into(), "Holds every codec; not every player or website takes it"),
+            };
+            ct = ct.child(chip(("container", i), name, o.container == k).tooltip(tip(help)).on_click(set(Box::new(move |o| o.container = k))));
+        }
+        let mut ac = row();
+        for (i, a) in ACodec::ALL.into_iter().enumerate() {
+            let help = if holds_audio(&out.ext, a) { a.name().to_string() }
+                else { format!("{} doesn't fit in .{}: used for audio-only export, CUT uses {}", a.name(), out.ext, out.audio.name()) };
+            ac = ac.child(chip(("acodec", i), a.name(), o.acodec == a).tooltip(tip(help)).on_click(set(Box::new(move |o| o.acodec = a))));
+        }
+        let mut ab = row().child(chip("abr_auto", "Auto", o.audio_kbps.is_none()).on_click(set(Box::new(|o| o.audio_kbps = None))));
+        for (i, k) in [96u32, 128, 192, 256, 320].into_iter().enumerate() {
+            ab = ab.child(chip(("abr", i), format!("{k}k"), o.audio_kbps == Some(k)).on_click(set(Box::new(move |o| o.audio_kbps = Some(k)))));
+        }
+        let result = format!("Saves as .{}: {}{}", out.ext, video_name(out.video),
+            if self.src_rates.has_audio { format!(" + {}", out.audio.name()) } else { String::new() });
 
         let folder = match &self.settings.out_dir {
             Some(d) => trunc(&file_name(d), 22),
@@ -2556,16 +2618,23 @@ impl CutvApp {
         let est = format!("Output length {}", fmt_tc(est_dur));
 
         div().flex().flex_col().gap(px(6.0))
-            .child(checkbox("normalize", "Normalize (H.264 + AAC .mp4)", o.normalize,
+            .child(checkbox("normalize", "Normalize (H.264 + AAC .mp4)", o.is_normalized(),
                     "On: always H.264/AAC in .mp4, plays everywhere. Off: keep the source codec and container.")
-                .on_click(set(Box::new(|o| o.normalize = !o.normalize))))
+                .on_click(set(Box::new(|o| o.set_normalized(!o.is_normalized())))))
+            .child(label("Video codec")).child(vc)
+            .child(label("Container")).child(ct)
             .child(label("Resolution")).child(res)
             .child(label("Framerate")).child(fr)
-            .child(label("Bitrate")).child(br)
+            .child(label("Video bitrate")).child(br)
+            .child(label("Audio codec")).child(ac)
+            .when(!o.acodec.lossless(), |d| d.child(label("Audio bitrate")).child(ab))
+            .child(row().child(btn("audio_only", format!("Export audio only (.{})", o.acodec.audio_ext()), TXT, 22.0, "Save just the sound of IN → OUT")
+                .on_click(cx.listener(|this, _, _, cx| { debug!("audio-only export clicked"); this.do_cut_audio(); cx.notify(); }))))
+            .child(div().text_size(px(12.0)).text_color(c(TXT)).child(result))
             .child(div().text_size(px(11.0)).text_color(c(TXT_DIM)).child(format!("Saving to: {folder}  (Preferences)")))
             .child(div().text_size(px(12.0)).text_color(c(TXT)).child(est))
             .child(row()
-                .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "Source resolution / framerate, auto bitrate, normalize on")
+                .child(btn("reset_export", "Reset export settings", TXT_DIM, 22.0, "H.264 + AAC .mp4, source resolution / framerate, auto bitrates")
                     .on_click(set(Box::new(|o| *o = Default::default())))))
             .child({ let b = self.render_gif_opts(cx).into_any_element(); self.foldable("GIF", b, cx) })
     }
@@ -3045,7 +3114,7 @@ impl CutvApp {
                 .child(tool("su_speed", "Speed (slow motion, fast forward)", d.speed, "Speed section in the side panel", |p| &mut p.speed))
                 .child(tool("su_crop", "Crop with aspect presets", d.crop, "Crop section in the side panel", |p| &mut p.crop))
                 .child(tool("su_gif", "GIF export", d.gif, "GIF button and G", |p| &mut p.gif))
-                .child(tool("su_opts", "Export options (fps, bitrate, resolution, normalize)", d.export_opts, "Export section in the side panel", |p| &mut p.export_opts))
+                .child(tool("su_opts", "Export options (codec, container, audio, bitrate, resolution)", d.export_opts, "Export section in the side panel", |p| &mut p.export_opts))
                 .child(tool("su_zoom", "Timeline zoom and minimap", d.zoom, "Zoom controls, minimap, Z and Ctrl + wheel", |p| &mut p.zoom))
                 .child(tool("su_thumbs", "Thumbnails and hover preview", d.thumbs, "Thumbnail strip on the timeline and the preview card", |p| &mut p.thumbs))
                 .child(tool("su_step", "Frame-step buttons", d.frame_step, "1f buttons in the top row (the , and . keys always work)", |p| &mut p.frame_step))
