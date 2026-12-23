@@ -1,3 +1,7 @@
+### `4454e82` · 2026-12-23 · chore: release v0.5.0
+- `Cargo.toml`
+- `Cargo.lock`
+
 ### `d6dc81c` · 2026-12-23 · docs: Phase 20 ships in v0.5.0
 - `PHASES.md`
 
