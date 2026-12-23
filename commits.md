@@ -1,3 +1,6 @@
+### `ea0c296` · 2026-12-23 · chore: LF line endings via .gitattributes
+- `.gitattributes`
+
 ### `c49b8f9` · 2026-12-23 · fix(export): custom bitrate is honoured instead of acting as a loose cap
 - `src/export.rs`
 - `examples/bitrate_check.rs`
