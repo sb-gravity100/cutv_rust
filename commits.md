@@ -46,6 +46,28 @@
 - `PLAN.md`
 - `PHASES.md`
 
+### `f02f158` · 2026-12-21 · docs: tick 19j, 19l, 19m, 19n and index CHANGELOG.md
+- `FILE_INDEX.md`
+- `PHASES.md`
+
+### `227c866` · 2026-12-21 · docs: add CHANGELOG.md with the 1.0.0 entry (19n)
+- `CHANGELOG.md`
+
+### `5c53390` · 2026-12-21 · docs: replace the stale Copilot instructions with pointers to the current docs (19n)
+- `.github/copilot-instructions.md`
+
+### `0a70c2b` · 2026-12-21 · docs: FILE_INDEX entries for export_check and the moved mpv spike (19n)
+- `FILE_INDEX.md`
+
+### `4ad4fd8` · 2026-12-21 · chore: move the mpv spike from src/bin to examples (19n)
+- `examples/mpv_spike.rs` (from `src/bin/mpv_spike.rs`)
+
+### `4349b4e` · 2026-12-21 · docs(readme): full shortcuts, requirements, troubleshooting, privacy and license (19m)
+- `README.md`
+
+### `fed26e4` · 2026-12-21 · fix(updater): pass paths to the relaunch command via env vars, relaunch and log on installer failure (19j)
+- `src/updater.rs`
+
 ### `45942b1` · 2026-12-21 · fix(ui): half-frame tolerance when skipping the release seek
 - `src/app.rs`
 
