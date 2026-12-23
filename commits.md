@@ -1,3 +1,6 @@
+### `7a782c3` · 2026-12-23 · docs: changelog for 0.5.0 and 0.5.1
+- `CHANGELOG.md`
+
 ### `4454e82` · 2026-12-23 · chore: release v0.5.0
 - `Cargo.toml`
 - `Cargo.lock`
