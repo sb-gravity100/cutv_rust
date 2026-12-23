@@ -41,28 +41,49 @@ fn ts_secs(pts: i64, tb: Rational) -> f64 {
     pts as f64 * f64::from(tb.numerator()) / f64::from(tb.denominator())
 }
 
-/// `-b:v`/`-maxrate`/`-bufsize` targeting the given bitrate (maxrate at
-/// 1.5x, bufsize at 2x — room for encoder-side VBR fluctuation without
-/// ballooning file size). `None` sets `b=0`, i.e. unconstrained
-/// (quality-only rate control), used when the source bitrate is unknown.
-fn set_bitrate_opts(d: &mut Dictionary, br_kbps: Option<u64>) {
-    match br_kbps {
-        Some(br) => {
-            d.set("b", &format!("{}", br * 1000));
-            d.set("maxrate", &format!("{}", br * 1000 * 3 / 2));
-            d.set("bufsize", &format!("{}", br * 1000 * 2));
+/// How the video encoder spends bits.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rate {
+    /// The user's custom bitrate: average-bitrate control, no quality target.
+    /// Mixing in `cq`/`crf` makes the encoder aim for quality and use the
+    /// bitrate only through `maxrate`, landing ~50% over the request (20a).
+    Target(u64),
+    /// Auto: visually-lossless quality mode, capped around the source's own
+    /// bitrate when known.
+    Auto(Option<u64>),
+}
+
+/// `-b:v`/`-maxrate`/`-bufsize` (maxrate at 1.5x, bufsize at 2x: room for
+/// encoder-side VBR fluctuation without ballooning file size).
+fn set_bitrate_opts(d: &mut Dictionary, kbps: u64) {
+    d.set("b", &format!("{}", kbps * 1000));
+    d.set("maxrate", &format!("{}", kbps * 1000 * 3 / 2));
+    d.set("bufsize", &format!("{}", kbps * 1000 * 2));
+}
+
+/// Sets the rate control: `key` (`cq`/`crf`) = `quality` in Auto only.
+/// Auto with no known source bitrate sets `b=0`, i.e. quality only.
+fn set_rate(d: &mut Dictionary, rate: Rate, key: &str, quality: &str) {
+    match rate {
+        Rate::Target(br) => set_bitrate_opts(d, br),
+        Rate::Auto(br) => {
+            d.set(key, quality);
+            match br {
+                Some(br) => set_bitrate_opts(d, br),
+                None => d.set("b", "0"),
+            }
         }
-        None => d.set("b", "0"),
     }
 }
 
-fn nvenc_opts(br_kbps: Option<u64>, profile: &str) -> Dictionary<'static> {
+fn nvenc_opts(rate: Rate, profile: &str) -> Dictionary<'static> {
     let mut d = Dictionary::new();
     d.set("preset", "p6");
     d.set("tune", "hq");
-    d.set("rc", "vbr");
-    d.set("cq", "18");
-    set_bitrate_opts(&mut d, br_kbps);
+    // Custom bitrate: CBR with the 2 s buffer. Measured on 3-30 s cuts it lands
+    // within ~6% of the request; VBR was up to 26% off on the same clips.
+    d.set("rc", if matches!(rate, Rate::Target(_)) { "cbr" } else { "vbr" });
+    set_rate(&mut d, rate, "cq", "18");
     d.set("spatial_aq", "1");
     d.set("temporal_aq", "1");
     d.set("aq-strength", "8");
@@ -71,35 +92,43 @@ fn nvenc_opts(br_kbps: Option<u64>, profile: &str) -> Dictionary<'static> {
     d
 }
 
-/// CPU h264/hevc: bitrate-targeted (ABR + VBV) when the source bitrate is
-/// known, CRF-only quality mode otherwise.
-fn cpu_h26x_opts(br_kbps: Option<u64>) -> Dictionary<'static> {
+/// CPU h264/hevc: bitrate-targeted (ABR + VBV) when a bitrate is asked for or
+/// the source's is known, CRF-only quality mode otherwise.
+fn cpu_h26x_opts(rate: Rate) -> Dictionary<'static> {
     let mut d = Dictionary::new();
     d.set("preset", "slow");
-    match br_kbps {
-        Some(br) => set_bitrate_opts(&mut d, Some(br)),
-        None => d.set("crf", "18"),
+    match rate {
+        Rate::Target(br) | Rate::Auto(Some(br)) => set_bitrate_opts(&mut d, br),
+        Rate::Auto(None) => d.set("crf", "18"),
     }
     d
 }
 
-fn crf_opts(crf: &str, br_kbps: Option<u64>) -> Dictionary<'static> {
+fn crf_opts(crf: &str, rate: Rate) -> Dictionary<'static> {
     let mut d = Dictionary::new();
-    d.set("crf", crf);
-    set_bitrate_opts(&mut d, br_kbps);
+    set_rate(&mut d, rate, "crf", crf);
     d
 }
 
 /// libaom-av1 / libvpx-vp9: their defaults are single-threaded and use the
 /// slowest `cpu-used` (AV1 1080p ran at ~1 fps), so set a fast speed preset,
 /// row-based multithreading, and one thread per core.
-fn libvpx_opts(crf: &str, br_kbps: Option<u64>, cpu_used: &str) -> Dictionary<'static> {
-    let mut d = crf_opts(crf, br_kbps);
+fn libvpx_opts(crf: &str, rate: Rate, cpu_used: &str) -> Dictionary<'static> {
+    let mut d = crf_opts(crf, rate);
     d.set("cpu-used", cpu_used);
     d.set("row-mt", "1");
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     d.set("threads", &threads.to_string());
     d
+}
+
+/// mpeg4 / mpeg2video: qscale 3 in Auto, plain bitrate when one is asked for.
+fn mpeg_opts(rate: Rate) -> (Dictionary<'static>, Option<i32>) {
+    let mut d = Dictionary::new();
+    match rate {
+        Rate::Target(br) => { set_bitrate_opts(&mut d, br); (d, None) }
+        Rate::Auto(_) => (d, Some(3)),
+    }
 }
 
 /// Encoder name + options for a source video codec, mirroring the values
@@ -132,21 +161,21 @@ impl Default for ExportOpts {
     }
 }
 
-fn video_enc_spec(id: codec::Id, use_nvenc: bool, br_kbps: Option<u64>) -> VideoEncSpec {
+fn video_enc_spec(id: codec::Id, use_nvenc: bool, rate: Rate) -> VideoEncSpec {
     use codec::Id as I;
     let (name, opts, qscale): (&'static str, Dictionary<'static>, Option<i32>) = match id {
-        I::H264 if use_nvenc => ("h264_nvenc", nvenc_opts(br_kbps, "high"), None),
-        I::HEVC if use_nvenc => ("hevc_nvenc", nvenc_opts(br_kbps, "main"), None),
-        I::H264 => ("libx264", cpu_h26x_opts(br_kbps), None),
-        I::HEVC => ("libx265", cpu_h26x_opts(br_kbps), None),
-        I::VP9 => ("libvpx-vp9", libvpx_opts("33", br_kbps, "4"), None),
-        I::VP8 => ("libvpx", crf_opts("10", br_kbps), None),
-        I::AV1 => ("libaom-av1", libvpx_opts("30", br_kbps, "8"), None),
-        I::MPEG4 => ("mpeg4", Dictionary::new(), Some(3)),
-        I::MPEG2VIDEO => ("mpeg2video", Dictionary::new(), Some(3)),
+        I::H264 if use_nvenc => ("h264_nvenc", nvenc_opts(rate, "high"), None),
+        I::HEVC if use_nvenc => ("hevc_nvenc", nvenc_opts(rate, "main"), None),
+        I::H264 => ("libx264", cpu_h26x_opts(rate), None),
+        I::HEVC => ("libx265", cpu_h26x_opts(rate), None),
+        I::VP9 => ("libvpx-vp9", libvpx_opts("33", rate, "4"), None),
+        I::VP8 => ("libvpx", crf_opts("10", rate), None),
+        I::AV1 => ("libaom-av1", libvpx_opts("30", rate, "8"), None),
+        I::MPEG4 => { let (d, q) = mpeg_opts(rate); ("mpeg4", d, q) },
+        I::MPEG2VIDEO => { let (d, q) = mpeg_opts(rate); ("mpeg2video", d, q) },
         I::PRORES => ("prores_ks", { let mut d = Dictionary::new(); d.set("profile", "3"); d }, None),
-        _ if use_nvenc => ("h264_nvenc", nvenc_opts(br_kbps, "high"), None),
-        _ => ("libx264", cpu_h26x_opts(br_kbps), None),
+        _ if use_nvenc => ("h264_nvenc", nvenc_opts(rate, "high"), None),
+        _ => ("libx264", cpu_h26x_opts(rate), None),
     };
     VideoEncSpec { name, opts, qscale }
 }
@@ -209,12 +238,13 @@ impl VideoPipe {
         let carry_src_br = !opts.normalize || src_id == codec::Id::H264;
         let br_kbps = (carry_src_br && stream.parameters().bit_rate() > 0)
             .then(|| (stream.parameters().bit_rate() as u64 / 1000).max(100));
-        let br_kbps = match opts.bitrate_kbps {
-            Some(b) => { debug!("export: bitrate override {b} kbps (source {br_kbps:?})"); Some(b.max(100)) }
-            None => br_kbps,
+        let rate = match opts.bitrate_kbps {
+            Some(b) => Rate::Target(b.max(100)),
+            None => Rate::Auto(br_kbps),
         };
+        debug!("export: rate control {rate:?} (source {br_kbps:?} kbps)");
         let enc_id = if opts.normalize { codec::Id::H264 } else { src_id };
-        let spec = video_enc_spec(enc_id, use_nvenc, br_kbps);
+        let spec = video_enc_spec(enc_id, use_nvenc, rate);
 
         let enc_codec = ff::encoder::find_by_name(spec.name)
             .ok_or_else(|| anyhow!("no video encoder registered for {}", spec.name))?;
@@ -245,6 +275,16 @@ impl VideoPipe {
         enc_ctx.set_format(if opts.normalize { format::Pixel::YUV420P } else { decoder.format() });
         enc_ctx.set_aspect_ratio(decoder.aspect_ratio());
         enc_ctx.set_time_base(stream.time_base());
+        // Without it encoders take 1/time_base (e.g. 15360) as the frame rate
+        // and budget bits per frame from that.
+        let fps = opts.fps.filter(|f| *f > 0.0)
+            .unwrap_or_else(|| f64::from(stream.avg_frame_rate()) * speed);
+        if fps.is_finite() && fps > 0.0 {
+            debug!("export: encoder frame rate {fps:.3}");
+            enc_ctx.set_frame_rate(Some(Rational::new((fps * 1000.0).round() as i32, 1000)));
+        } else {
+            log::warn!("export: source frame rate unknown, encoder uses its default");
+        }
 
         let mut flags = codec::Flags::empty();
         if global_header { flags |= codec::Flags::GLOBAL_HEADER; }
