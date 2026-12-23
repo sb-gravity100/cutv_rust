@@ -1,3 +1,7 @@
+### `ffeb00f` · 2026-12-23 · docs: plan Phase 20 (bitrate fix, export formats, audio, fragmented files)
+- `PLAN.md`
+- `PHASES.md`
+
 ### `45942b1` · 2026-12-21 · fix(ui): half-frame tolerance when skipping the release seek
 - `src/app.rs`
 
