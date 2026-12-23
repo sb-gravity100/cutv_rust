@@ -1,3 +1,9 @@
+### `314d3be` · 2026-12-23 · test: unit tests for format resolution, typed bitrates and settings migration
+- `src/formats.rs`
+- `src/util.rs`
+- `src/settings.rs`
+- `examples/bitrate_check.rs`
+
 ### `31457a2` · 2026-12-23 · feat(export): video codec, container and audio pickers, audio-only export, typed bitrate
 - `src/formats.rs`
 - `src/export.rs`
