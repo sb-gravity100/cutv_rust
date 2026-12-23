@@ -309,6 +309,8 @@ Release (only after SB's yes): clean-VM install + update test, `npm run bump -- 
 
 ## Phase 20 — bitrate fix, export formats, audio options, fragmented/hybrid files (target v1.0.0, 2026-12-23)
 
+Shipped in v0.5.0 together with the finished Phase 19 items (SB chose 0.5.0 over 1.0.0, 2026-12-23; the open Phase 19 items stay for 1.0.0).
+
 SB asked 2026-12-23. Details and measurements in PLAN.md "Export formats, audio and fragmented files (Phase 20)".
 
 - [x] 20a Custom bitrate is honoured: average-bitrate rate control instead of a quality target, encoder told the real frame rate; `examples/bitrate_check.rs` measures it. Bitrate can be typed, not only stepped.
