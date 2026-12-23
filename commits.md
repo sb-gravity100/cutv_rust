@@ -1,3 +1,7 @@
+### `6ad2a14` · 2026-12-23 · docs: AV1 stays on libaom, no SVT-AV1 rebuild
+- `PLAN.md`
+- `PHASES.md`
+
 ### `6b6c0b6` · 2026-12-23 · docs: Phase 20 results in PLAN, PHASES, FILE_INDEX, README, CLAUDE
 - `PLAN.md`
 - `PHASES.md`
