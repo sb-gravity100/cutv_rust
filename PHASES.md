@@ -317,7 +317,7 @@ SB asked 2026-12-23. Details and measurements in PLAN.md "Export formats, audio 
 - [x] 20d Open MKV files without a duration (live, or cut off by a crash) and use the real length of fragmented MP4s cut off by a crash.
 - [x] 20e `examples/format_check.rs`: exports the codec/container/audio combinations and re-opens each one.
 
-Still open: the new panel rows have not been looked at in the running app; AV1 on the CPU is slow (about 4 fps at 2340x1080), `libsvtav1` would need an FFmpeg rebuild.
+Still open: the new panel rows have not been looked at in the running app; AV1 on the CPU is slow (about 4 fps at 2340x1080), SB chose to leave it (no `libsvtav1` rebuild, 2026-12-23).
 
 Not chosen by SB: keeping several audio tracks; ProRes/DNxHR/FFV1 export.
 
