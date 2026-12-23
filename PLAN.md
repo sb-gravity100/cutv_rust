@@ -331,6 +331,19 @@ SB: "a checklist on what the user wants and the structure and layout they want",
 - **Proxy segment left in %TEMP% on exit:** the exit sweep ran while the decode thread still had a segment open (os error 32). Fixed: `Player::shutdown()` joins the decode thread (up to 1 s) before `CutvApp`'s `Drop` sweeps.
 - **Seeks landing at the wrong time ("No such file or directory"):** segments 2-4 vanished mid-session and every seek into them landed at 10.067 s. Two causes: the exit/Clear-cache sweep deleted every `cutv_proxy_*` file, including ones another running CutV window (now common with Insta-cut) or this window had not opened yet; and a failed segment switch left the old input in place. Fixed: per-process `.inuse.<pid>` markers (non-deletable while held) protect live proxies from other windows' sweeps, Clear cache keeps this window's own, and the player falls back to the source when a segment can't be opened (on seek and when crossing a segment end).
 
+### Export formats, audio and fragmented files (Phase 20, target v1.0.0, 2026-12-23)
+
+**Custom bitrate bug.** Measured with `examples/bitrate_check.rs` (10 s cuts, h264_nvenc): 2000 kbps asked gave 2981 (+49%), 8000 gave 11657 (+46%), 500 gave 920 on `sample.mp4`; `sample_60fps.mp4` was the same. NVENC got `cq=18` together with the bitrate, so it aimed for quality and used the bitrate only through the 1.5x `maxrate` cap. The CPU VP9/AV1 paths had the same shape (`crf` + `b`), and mpeg4/mpeg2 ignored the setting. The encoder was also never given a frame rate. Fix: a custom bitrate means average-bitrate control with no `cq`/`crf`/qscale; Auto keeps the quality modes.
+
+**Export format.** `ExportOpts` holds `vcodec`, `container`, `acodec`, `audio_kbps` in place of `normalize`. Defaults are H.264 + AAC + MP4, the old "normalize on"; the checkbox stays as a preset that sets all three, and unticking it sets video and container to Source. Old settings files migrate from `normalize`.
+- `export::resolve()` is the one place that turns the choices plus the source's codec/extension into something the container can hold. Codec not allowed in the source's container: MKV. Source codec not allowed in the chosen container: H.264. Audio codec not allowed: AAC (Opus in WebM). The UI, the file extension and the encoder all use its result.
+- Fragmented MP4 = `frag_keyframe+delay_moov+default_base_moof`. Hybrid MP4 = the same plus `hybrid_fragmented`: fragmented while writing, rewritten as a normal MP4 at the end.
+- H.264/HEVC/AV1 try NVENC first with the existing CPU retry. AV1 NVENC needs an RTX 40 card or newer; elsewhere AV1 is libaom, which is slow.
+- MP3 uses `libmp3lame` if the FFmpeg build has it, else Windows' own encoder (`mp3_mf`), because the vcpkg build has no LAME.
+- PCM is offered in MKV/MOV/AVI, not MP4 (few players support it there).
+
+**Opening.** Complete fragmented and hybrid MP4s already open, seek and play. MKVs with no duration (live, or OBS/crash leftovers) failed with "no duration", and a cut-off fragmented MP4 reported 33.4 s for 25.9 s of video. `probe::duration_secs()` measures the end of the file in those cases.
+
 ### Open questions for SB
 
 1. ~~Bundle the FFmpeg DLLs or keep requiring vcpkg?~~ Decided 2026-12-21: bundle (19a).
